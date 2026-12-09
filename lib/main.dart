@@ -40,8 +40,8 @@ class MemoJourneyApp extends StatelessWidget {
     return MaterialApp(
       title: '忆途 MemoJourney',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: AppTheme.accent),
-        scaffoldBackgroundColor: AppTheme.ground,
+        colorScheme: ColorScheme.fromSeed(seedColor: AppTheme.ink800),
+        scaffoldBackgroundColor: AppTheme.canvas,
         useMaterial3: true,
       ),
       home: AppShell(

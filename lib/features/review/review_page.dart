@@ -19,6 +19,7 @@ import '../../render/card_renderer.dart';
 import '../../render/harmonization.dart';
 import '../../scheduling/fsrs6.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/pressable.dart';
 
 /// One queue entry: a card with the note and template it renders
 /// through. Resolved once when the session opens, so rendering
@@ -787,12 +788,53 @@ class _ReviewPageState extends State<ReviewPage> {
   @override
   Widget build(BuildContext context) {
     final session = widget.session;
+    final remaining = session.entries.length - session.reviewedCount;
+    final newRemaining = session.entries
+        .skip(session.reviewedCount)
+        .where((e) => e.card.type == 0)
+        .length;
+    final fraction = session.entries.isEmpty
+        ? 0.0
+        : (session.reviewedCount / session.entries.length).clamp(0.0, 1.0);
     return Scaffold(
       appBar: widget.showAppBar
           // Top-bar exception (2026-11-03): raised above the
           // WebView card below; other native chrome stays flat.
           ? AppBar(
-              title: Text(session.deck.name),
+              title: Container(
+                key: const ValueKey('deck-pill'),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 7, horizontal: 14),
+                decoration: BoxDecoration(
+                  color: AppTheme.card,
+                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+                  boxShadow: AppTheme.insetSm,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Text(
+                      session.deck.name,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.ink900,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      '待复习 $remaining · 新卡 $newRemaining',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.ink500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               elevation: 4.0,
               actions: [
                 IconButton(
@@ -822,15 +864,44 @@ class _ReviewPageState extends State<ReviewPage> {
             )
           : Column(
               children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Container(
+                    key: const ValueKey('review-progress-track'),
+                    height: 8,
+                    padding: const EdgeInsets.all(1.5),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surface,
+                      borderRadius:
+                          BorderRadius.circular(AppTheme.controlRadius),
+                      boxShadow: AppTheme.insetSm,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FractionallySizedBox(
+                        key: const ValueKey('review-progress-fill'),
+                        widthFactor: fraction,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius:
+                                BorderRadius.circular(AppTheme.controlRadius),
+                            gradient: const LinearGradient(
+                              colors: [AppTheme.ink700, AppTheme.ink900],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
                 Expanded(
                   child: _animatedCardArea(context, session),
                 ),
                 if (session.revealed)
                   _GradingBar(
                     // One bar state per card: when the session
-                    // advances, the key changes and the selection
-                    // resets instead of leaking the previous
-                    // card's grade into the next card's bar.
+                    // advances, the key changes and the submission
+                    // latch resets instead of leaking into the next card.
                     key: ValueKey(session.current?.card.id),
                     session: session,
                   )
@@ -839,9 +910,43 @@ class _ReviewPageState extends State<ReviewPage> {
                     padding: const EdgeInsets.all(16),
                     child: SizedBox(
                       width: double.infinity,
-                      child: ElevatedButton(
-                        onPressed: () => session.reveal(),
-                        child: const Text('显示答案'),
+                      child: Pressable(
+                        onTap: () => session.reveal(),
+                        builder: (context, pressed) => Transform.scale(
+                          scale: pressed ? 0.98 : 1.0,
+                          child: Container(
+                            key: const ValueKey('show-answer-button'),
+                            decoration: BoxDecoration(
+                              gradient: AppTheme.primaryButtonGradient,
+                              borderRadius: BorderRadius.circular(
+                                AppTheme.controlRadius,
+                              ),
+                              border: Border.all(
+                                color: AppTheme.primaryButtonBorder,
+                              ),
+                              boxShadow: pressed
+                                  ? AppTheme.primaryPressedShadow
+                                  : AppTheme.raisedSm,
+                            ),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                vertical: 15,
+                                horizontal: 24,
+                              ),
+                              child: Center(
+                                child: Text(
+                                  '显示答案',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.primaryButtonText,
+                                    letterSpacing: 0.3,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -920,17 +1025,12 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 }
 
-/// Grading bar (Task R3): one segmented row, four equal segments.
-/// The segment values are the display labels: `find.byType`
-/// matches on runtimeType equality, so the R3 test's raw
-/// `SegmentedButton` finder only matches a `SegmentedButton<dynamic>`
-/// widget — typing the segments as Rating would make the bar
-/// invisible to that finder. Selection is local state, reset by
-/// the card key at the call site; tapping a segment selects it and
-/// grades (the session guard plus the disabled-while-grading bar
-/// are the double-grade protection, unchanged from the old row of
-/// buttons). Interval previews stay under each label — the
-/// phase-1 deck-options subset exists for grading previews.
+/// Grading bar (Draft E): four equal neumorphic rating buttons
+/// with Good emphasized in dark primary gradient. While a grade
+/// is in flight (or already submitted for the current card), the
+/// whole row fades to 0.48 opacity, ignores pointer events, and
+/// disables taps; the session's in-flight guard remains the true
+/// double-grade protection. Interval previews sit above each label.
 class _GradingBar extends StatefulWidget {
   const _GradingBar({super.key, required this.session});
 
@@ -948,60 +1048,119 @@ class _GradingBarState extends State<_GradingBar> {
     Rating.easy: '容易',
   };
 
-  Set<dynamic> _selected = {};
+  bool _submitted = false;
 
-  void _onSelectionChanged(Set<dynamic> selection) {
-    if (selection.isEmpty) return;
-    setState(() => _selected = selection);
-    final label = selection.single as String;
-    final rating =
-        _labels.entries.singleWhere((e) => e.value == label).key;
-    unawaited(widget.session.grade(rating));
+  void _onRate(Rating rating) {
+    if (_submitted || widget.session.isGrading) return;
+    setState(() => _submitted = true);
+    unawaited(
+      widget.session.grade(rating).catchError((Object error, StackTrace stack) {
+        if (mounted) setState(() => _submitted = false);
+        Error.throwWithStackTrace(error, stack);
+      }),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final previews = widget.session.previews;
+    final locked = widget.session.isGrading || _submitted;
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.all(8),
-        child: SizedBox(
-          width: double.infinity,
-          child: SegmentedButton<dynamic>(
-            segments: [
-              for (final rating in Rating.values)
-                ButtonSegment<dynamic>(
-                  value: _labels[rating]!,
-                  label: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_labels[rating]!),
-                      Text(
-                        previews[rating] ?? '',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ],
+        child: Opacity(
+          opacity: locked ? 0.48 : 1.0,
+          child: IgnorePointer(
+            ignoring: locked,
+            child: Row(
+              children: [
+                for (var i = 0; i < Rating.values.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 9),
+                  Expanded(
+                    child: _RateButton(
+                      rating: Rating.values[i],
+                      label: _labels[Rating.values[i]]!,
+                      preview: previews[Rating.values[i]] ?? '',
+                      emphasized: Rating.values[i] == Rating.good,
+                      onPressed:
+                          locked ? null : () => _onRate(Rating.values[i]),
+                    ),
                   ),
-                ),
-            ],
-            selected: _selected,
-            // No grade chosen yet: the bar starts with nothing
-            // selected. (SegmentedButton asserts a non-empty
-            // selection unless this is true.)
-            emptySelectionAllowed: true,
-            // Disabled while a grade is in flight: the session
-            // guard is the real protection, this keeps the second
-            // tap from even starting.
-            onSelectionChanged:
-                widget.session.isGrading ? null : _onSelectionChanged,
-            showSelectedIcon: false,
-            style: SegmentedButton.styleFrom(
-              foregroundColor: AppTheme.ink,
-              selectedForegroundColor: AppTheme.ground,
-              selectedBackgroundColor: AppTheme.ink,
-              side: const BorderSide(color: AppTheme.border),
+                ],
+              ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RateButton extends StatelessWidget {
+  const _RateButton({
+    required this.rating,
+    required this.label,
+    required this.preview,
+    required this.emphasized,
+    required this.onPressed,
+  });
+
+  final Rating rating;
+  final String label;
+  final String preview;
+  final bool emphasized;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Pressable(
+      onTap: onPressed,
+      builder: (context, pressed) => Transform.scale(
+        scale: pressed ? 0.96 : 1.0,
+        child: Container(
+          key: ValueKey('rate-${rating.name}'),
+          padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: emphasized
+                  ? AppTheme.primaryButtonBorder
+                  : AppTheme.hairline,
+            ),
+            gradient: emphasized
+                ? AppTheme.primaryButtonGradient
+                : const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [AppTheme.elevated, AppTheme.card],
+                  ),
+            boxShadow: pressed ? AppTheme.insetSm : AppTheme.raisedSm,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                preview,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: emphasized
+                      ? AppTheme.primaryButtonText
+                      : AppTheme.ink500,
+                ),
+              ),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w900,
+                  color: emphasized
+                      ? AppTheme.primaryButtonText
+                      : AppTheme.ink900,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -1129,7 +1288,7 @@ class _WebViewUnavailableCard extends StatelessWidget {
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             color: Colors.white,
-            border: Border.all(color: AppTheme.border),
+            border: Border.all(color: AppTheme.borderSubtle),
             borderRadius: BorderRadius.circular(AppTheme.cardRadius),
           ),
           child: const Column(

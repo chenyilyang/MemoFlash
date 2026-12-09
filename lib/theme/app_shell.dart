@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'app_theme.dart';
 
-/// Native app shell: flat top bar + bottom tab bar.
+/// Draft E cool-grey neumorphic app shell: flat top bar + gradient bottom tab bar.
 /// [tabs] holds exactly one page widget per tab, in tab order:
 /// 牌组首页, 复习, 统计, 导入, 我的.
 class AppShell extends StatefulWidget {
@@ -53,34 +53,80 @@ class _AppShellState extends State<AppShell> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppTheme.ground,
-      // Top-bar exception (2026-11-03): the top bar alone
-      // carries elevation, so it reads as raised above the
-      // card below; all other native chrome stays flat.
+      backgroundColor: AppTheme.surface,
       appBar: AppBar(
         title: Text(AppShell.tabLabels[_index]),
-        backgroundColor: AppTheme.tonalPanel,
-        foregroundColor: AppTheme.ink,
-        elevation: 4.0,
+        backgroundColor: AppTheme.surface,
+        foregroundColor: AppTheme.ink900,
+        elevation: 0.0,
+        scrolledUnderElevation: 0.0,
       ),
       body: IndexedStack(index: _index, children: widget.tabs),
-      bottomNavigationBar: NavigationBar(
-        backgroundColor: AppTheme.ground,
-        selectedIndex: _index,
-        onDestinationSelected: (int i) {
-          setState(() => _index = i);
-          // Task 16 (W1): tell the review tab's host whether it
-          // is visible; an overlay WebView window cannot hide
-          // itself when its tab is left.
-          widget.reviewHostVisible?.value = (i == 1);
-        },
-        destinations: <NavigationDestination>[
-          for (int i = 0; i < AppShell.tabLabels.length; i++)
-            NavigationDestination(
-              icon: Icon(AppShell.tabIcons[i]),
-              label: AppShell.tabLabels[i],
+      bottomNavigationBar: Container(
+        height: 76.0,
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[Color(0xFFE9EDF3), Color(0xFFE2E7EE)],
+          ),
+          border: Border(
+            top: BorderSide(color: Color(0xCCFFFFFF), width: 1.0),
+          ),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              offset: Offset(0, -6),
+              blurRadius: 18,
+              color: Color(0x47A8B0BF),
             ),
-        ],
+          ],
+        ),
+        child: NavigationBar(
+          height: 76.0,
+          backgroundColor: Colors.transparent,
+          elevation: 0.0,
+          indicatorColor: Colors.transparent,
+          selectedIndex: _index,
+          onDestinationSelected: (int i) {
+            setState(() => _index = i);
+            // Task 16 (W1): tell the review tab's host whether it
+            // is visible; an overlay WebView window cannot hide
+            // itself when its tab is left.
+            widget.reviewHostVisible?.value = (i == 1);
+          },
+          destinations: <NavigationDestination>[
+            for (int i = 0; i < AppShell.tabLabels.length; i++)
+              NavigationDestination(
+                icon: i == _index
+                    ? Container(
+                        width: 36.0,
+                        height: 30.0,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12.0),
+                          gradient: const LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: <Color>[
+                              Color(0xFFF7F9FD),
+                              Color(0xFFE3E8F0),
+                            ],
+                          ),
+                          boxShadow: AppTheme.raisedSm,
+                        ),
+                        child: Icon(
+                          AppShell.tabIcons[i],
+                          color: AppTheme.ink900,
+                        ),
+                      )
+                    : Icon(
+                        AppShell.tabIcons[i],
+                        color: AppTheme.ink400,
+                      ),
+                label: AppShell.tabLabels[i],
+              ),
+          ],
+        ),
       ),
     );
   }

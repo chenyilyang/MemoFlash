@@ -9,6 +9,7 @@ import '../../data/anki_database.dart';
 import '../../data/models.dart';
 import '../../data/repositories.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/pressable.dart';
 import '../review/review_page.dart';
 import '../settings/settings_page.dart';
 
@@ -184,41 +185,61 @@ class DeckHome extends StatelessWidget {
     // the decks (reviewed = total − due).
     final reviewed = queueReviewed ?? (totalCards - totalDue);
     final queueSize = queueTotal ?? totalCards;
+    Deck? startReviewDeck;
+    if (totalDue > 0) {
+      final dueDecks = visible.where((d) => d.due > 0);
+      startReviewDeck =
+          dueDecks.isNotEmpty ? dueDecks.first.deck : visible.first.deck;
+    }
+    final startDeck = startReviewDeck;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        _GreetingHeader(due: totalDue),
-        const SizedBox(height: 16),
+        _GreetingHeader(
+          due: totalDue,
+          onStartReview:
+              startDeck == null ? null : () => onOpenDeck?.call(startDeck),
+        ),
+        const SizedBox(height: 14),
         _CountTiles(
           due: totalDue,
           newCount: totalNew,
           deckCount: visible.length,
           done: totalCards - totalDue,
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
         _QueueTrack(reviewed: reviewed, total: queueSize),
-        const SizedBox(height: 16),
-        GestureDetector(
+        const SizedBox(height: 14),
+        Pressable(
           onTap: onCreateDeck,
-          child: Container(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-            decoration: BoxDecoration(
-              color: AppTheme.accent,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: const Text(
-              '新建牌组',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
+          builder: (context, pressed) => Transform.scale(
+            scale: pressed ? 0.98 : 1.0,
+            child: Container(
+              width: double.infinity,
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+              decoration: BoxDecoration(
+                gradient: AppTheme.primaryButtonGradient,
+                border: Border.all(color: AppTheme.primaryButtonBorder),
+                borderRadius:
+                    BorderRadius.circular(AppTheme.controlRadius),
+                boxShadow: pressed
+                    ? AppTheme.primaryPressedShadow
+                    : AppTheme.raisedSm,
+              ),
+              child: const Text(
+                '新建牌组',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: AppTheme.primaryButtonText,
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
         for (final node in tree) _DeckNodeTile(node: node, depth: 0,
             onOpenDeck: onOpenDeck),
       ],
@@ -226,40 +247,82 @@ class DeckHome extends StatelessWidget {
   }
 }
 
-/// Greeting header (Task R2): h1 greeting, today's due-count line,
-/// grey date line. The greeting is static per the brief's test
-/// (it asserts '早上好'); no emoji, no tracked eyebrow.
+/// Greeting header (Task R2 / Draft E hero card): eyebrow '早上好',
+/// 36px w900 due headline, date line, and primary pill CTA when due > 0.
 class _GreetingHeader extends StatelessWidget {
-  const _GreetingHeader({required this.due});
+  const _GreetingHeader({required this.due, this.onStartReview});
 
   final int due;
+  final VoidCallback? onStartReview;
 
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
     const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          '早上好',
-          style: TextStyle(
-            fontSize: 26,
-            fontWeight: FontWeight.w400,
-            color: AppTheme.ink,
+    return Container(
+      padding: const EdgeInsets.all(AppTheme.cardPadding),
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: AppTheme.raisedLg,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '早上好',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.ink500,
+              letterSpacing: 0.46,
+            ),
           ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '今天有 $due 张待复习',
-          style: const TextStyle(fontSize: 14, color: AppTheme.ink),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '${now.month}月${now.day}日 ${weekdays[now.weekday - 1]}',
-          style: const TextStyle(fontSize: 14, color: AppTheme.muted),
-        ),
-      ],
+          const SizedBox(height: 4),
+          Text(
+            '今天有 $due 张待复习',
+            style: AppTheme.heroTitle,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${now.month}月${now.day}日 ${weekdays[now.weekday - 1]}',
+            style: const TextStyle(fontSize: 13, color: AppTheme.ink500),
+          ),
+          if (due > 0) ...[
+            const SizedBox(height: 10),
+            Pressable(
+              onTap: onStartReview,
+              builder: (context, pressed) => Transform.scale(
+                scale: pressed ? 0.98 : 1.0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 22,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    gradient: AppTheme.primaryButtonGradient,
+                    border: Border.all(color: AppTheme.primaryButtonBorder),
+                    borderRadius:
+                        BorderRadius.circular(AppTheme.controlRadius),
+                    boxShadow: pressed
+                        ? AppTheme.primaryPressedShadow
+                        : AppTheme.raisedSm,
+                  ),
+                  child: const Text(
+                    '开始复习',
+                    style: TextStyle(
+                      color: AppTheme.primaryButtonText,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -304,22 +367,24 @@ class _CountTiles extends StatelessWidget {
 
   Widget _tile(String label, int value) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: AppTheme.tonalPanel,
-        borderRadius: BorderRadius.circular(16),
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+        boxShadow: AppTheme.insetSm,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             '$value',
-            style: AppTheme.tabularFigure(fontSize: 24),
+            style: AppTheme.tabularFigure(fontSize: 24)
+                .copyWith(color: AppTheme.ink900),
           ),
           const SizedBox(height: 4),
           Text(
             label,
-            style: const TextStyle(fontSize: 12, color: AppTheme.muted),
+            style: const TextStyle(fontSize: 12, color: AppTheme.ink500),
           ),
         ],
       ),
@@ -352,9 +417,9 @@ class _QueueTrack extends StatelessWidget {
         Expanded(
           child: LinearProgressIndicator(
             value: ratio,
-            backgroundColor: AppTheme.border,
+            backgroundColor: AppTheme.borderSubtle,
             valueColor:
-                const AlwaysStoppedAnimation<Color>(AppTheme.accent),
+                const AlwaysStoppedAnimation<Color>(AppTheme.ink800),
           ),
         ),
         const SizedBox(width: 8),
@@ -386,9 +451,9 @@ class LoadErrorCard extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: AppTheme.ground,
+            color: AppTheme.card,
             borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-            border: Border.all(color: AppTheme.border),
+            border: Border.all(color: AppTheme.borderSubtle),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -442,17 +507,10 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
             if (hasChildren)
               _parentCard(node, summary)
             else
-              GestureDetector(
+              Pressable(
                 onTap: () => widget.onOpenDeck?.call(summary.deck),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 16, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: AppTheme.ground,
-                    borderRadius:
-                        BorderRadius.circular(AppTheme.cardRadius),
-                    border: Border.all(color: AppTheme.border),
-                  ),
+                builder: (context, pressed) => _deckCard(
+                  pressed: pressed,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -461,13 +519,21 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
+                          color: AppTheme.ink900,
                         ),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                          '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张'),
+                        '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张',
+                        style: const TextStyle(color: AppTheme.ink500),
+                      ),
                       const SizedBox(height: 4),
-                      LinearProgressIndicator(value: node.aggregateProgress),
+                      LinearProgressIndicator(
+                        value: node.aggregateProgress,
+                        backgroundColor: AppTheme.borderSubtle,
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                            AppTheme.ink800),
+                      ),
                     ],
                   ),
                 ),
@@ -489,20 +555,27 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                             turns: _expanded ? 0.25 : 0.0,
                             duration: const Duration(milliseconds: 200),
                             curve: Curves.easeOut,
-                            child: const Icon(Icons.chevron_right),
+                            child: const Icon(
+                              Icons.chevron_right,
+                              color: AppTheme.ink700,
+                            ),
                           ),
                         if (hasChildren) const SizedBox(width: 4),
                         Text(
                           node.name,
                           style: const TextStyle(
-                              fontWeight: FontWeight.bold),
+                            fontWeight: FontWeight.bold,
+                            color: AppTheme.ink900,
+                          ),
                         ),
                       ],
                     ),
                     if (hasChildren) ...[
                       const SizedBox(height: 4),
                       Text(
-                          '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张'),
+                        '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张',
+                        style: const TextStyle(color: AppTheme.ink500),
+                      ),
                     ],
                   ],
                 ),
@@ -529,18 +602,40 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
     );
   }
 
+  Widget _deckCard({required Widget child, bool pressed = false}) {
+    final inner = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: child,
+    );
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: pressed ? AppTheme.insetSm : AppTheme.raisedMd,
+      ),
+      child: widget.depth > 0
+          ? ClipRRect(
+              borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  border: Border(
+                    left: BorderSide(color: AppTheme.ink700, width: 3),
+                  ),
+                ),
+                child: inner,
+              ),
+            )
+          : inner,
+    );
+  }
+
   /// A parent deck's card: tapping the card (name, counts,
   /// progress) toggles the unit list; the review entry is a
   /// separate tap target outside the toggle detector, and only
   /// appears when the parent has cards of its own.
   Widget _parentCard(DeckNode node, DeckProgress summary) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppTheme.ground,
-        borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-        border: Border.all(color: AppTheme.border),
-      ),
+    return _deckCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -555,7 +650,10 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                       turns: _expanded ? 0.25 : 0.0,
                       duration: const Duration(milliseconds: 200),
                       curve: Curves.easeOut,
-                      child: const Icon(Icons.chevron_right),
+                      child: const Icon(
+                        Icons.chevron_right,
+                        color: AppTheme.ink700,
+                      ),
                     ),
                     const SizedBox(width: 4),
                     Expanded(
@@ -564,6 +662,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
+                          color: AppTheme.ink900,
                         ),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -572,9 +671,16 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                    '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张'),
+                  '待复习 ${node.aggregateDue} · 共 ${node.aggregateTotal} 张',
+                  style: const TextStyle(color: AppTheme.ink500),
+                ),
                 const SizedBox(height: 4),
-                LinearProgressIndicator(value: node.aggregateProgress),
+                LinearProgressIndicator(
+                  value: node.aggregateProgress,
+                  backgroundColor: AppTheme.borderSubtle,
+                  valueColor:
+                      const AlwaysStoppedAnimation<Color>(AppTheme.ink800),
+                ),
               ],
             ),
           ),
@@ -588,6 +694,9 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
               child: TextButton(
                 onPressed: () =>
                     widget.onOpenDeck?.call(summary.deck),
+                style: TextButton.styleFrom(
+                  foregroundColor: AppTheme.ink900,
+                ),
                 child: const Text('复习'),
               ),
             ),

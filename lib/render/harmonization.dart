@@ -30,17 +30,20 @@ import 'package:memojourney/theme/app_theme.dart';
 /// `span` or any template span class, so e.g. a French template's
 /// conjugation colors survive byte-identical.
 ///
-/// Tokens (Task R7 re-token, amended 2026-11-03): the study card
-/// alone is a rounded shadow wrap — page background
-/// [AppTheme.tonalPanel], card background [AppTheme.ground],
-/// card radius [AppTheme.cardRadius], shadow
-/// `0 8px 24px rgba(0,0,0,0.16)` (never `!important`); text
-/// [AppTheme.ink], accent [AppTheme.accent]; no gradient anywhere.
-/// Native Flutter chrome stays flat except the top bars
-/// (AppBar elevation exception) and this WebView card. The font has no chrome token, so
-/// the documented default is used (system + CJK font stack); the
-/// button rule is a flat accent pill; the sound button reuses the
-/// same flat accent in a round icon shape.
+/// Tokens (Draft E re-token, Task E7): the study card floats as a
+/// rounded neumorphic wrap — page background [AppTheme.surface],
+/// card background [AppTheme.card], card radius
+/// [AppTheme.cardRadius] (26px), raisedLg neumorphic shadow
+/// `10px 12px 24px rgba(166,174,189,0.58), -9px -9px 22px rgba(255,255,255,0.92)`
+/// (never `!important`), text [AppTheme.ink900]; no gradient
+/// anywhere. The font uses the documented system + CJK font stack.
+/// Generic buttons use the dark capsule primary style
+/// ([AppTheme.primaryButtonBottom], [AppTheme.primaryButtonText],
+/// [AppTheme.primaryButtonBorder]); `.memo-sound` is a round
+/// neumorphic button ([AppTheme.card], [AppTheme.ink800], raisedSm
+/// shadow, hairline border); `.memo-type` uses an ink-series
+/// border ([AppTheme.ink300]); `.cloze` and `.memo-type-correct`
+/// use monochrome [AppTheme.ink900].
 class Harmonization {
   Harmonization._();
 
@@ -49,15 +52,16 @@ class Harmonization {
   /// from the insertion.
   static String applyTokens(String html) {
     final style = '<style data-memojourney-harmonization>'
-        'html{background:${_hex(AppTheme.tonalPanel)};}'
-        'body{background:${_hex(AppTheme.ground)};}'
-        '.card{background:${_hex(AppTheme.ground)};'
-        'color:${_hex(AppTheme.ink)};'
+        'html{background:${_hex(AppTheme.surface)};}'
+        'body{background:${_hex(AppTheme.surface)};}'
+        '.card{background:${_hex(AppTheme.card)};'
+        'color:${_hex(AppTheme.ink900)};'
         "font-family:-apple-system,'PingFang SC','Noto Sans SC',"
         "'Helvetica Neue',sans-serif;"
         'border-radius:${_radius()};}'
-        'button{background:${_hex(AppTheme.accent)}!important;'
-        'color:#ffffff!important;border:none!important;'
+        'button{background:${_hex(AppTheme.primaryButtonBottom)}!important;'
+        'color:${_hex(AppTheme.primaryButtonText)}!important;'
+        'border:1px solid ${_hex(AppTheme.primaryButtonBorder)}!important;'
         'border-radius:999px!important;'
         'padding:6px 16px!important;}'
         // Layout-level rules (Task 14, CSS only): centered narrow
@@ -66,7 +70,7 @@ class Harmonization {
         // Study-card wrap (2026-11-03 fix, user screenshot;
         // 2026-11-03 follow-up: explicit 16px inset on phones):
         // the whole body.card floats as one rounded card on the
-        // tonal page. width:calc(100% - 32px) + margin:auto gives
+        // surface page. width:calc(100% - 32px) + margin:auto gives
         // a real 16px side inset even below the 640px cap (plain
         // margin:auto collapses to 0 there); box-sizing keeps
         // the 16px side padding inside that width instead of
@@ -76,29 +80,36 @@ class Harmonization {
         'body.card{max-width:640px;width:calc(100% - 32px);'
         'margin:16px auto;box-sizing:border-box;'
         'padding:20px 16px;line-height:1.7;font-size:17px;'
-        'box-shadow:0 8px 24px rgba(0,0,0,0.16);}'
+        'box-shadow:10px 12px 24px rgba(166,174,189,0.58), '
+        '-9px -9px 22px rgba(255,255,255,0.92);}'
         'img{max-width:100%;height:auto;border-radius:12px;'
         'display:block;margin:12px auto;}'
         '.memo-type{width:100%!important;box-sizing:border-box!important;'
-        'padding:10px 14px!important;border:1.5px solid #c8ddd2!important;'
+        'padding:10px 14px!important;'
+        'border:1.5px solid ${_hex(AppTheme.ink300)}!important;'
         'border-radius:12px!important;font-size:17px!important;'
         'margin:8px 0!important;}'
-        // Round icon button: the flat accent background flows
-        // through from the generic button rule, so the sound button
-        // stays chrome-styled; its own shape rules carry !important
-        // (app-owned class) except display, which is never
+        // Round neumorphic sound button: overrides the generic dark
+        // capsule button with card surface, ink-800 glyph, raisedSm
+        // shadow, and hairline border. App-owned visual/shape rules
+        // carry !important except display, which is never
         // strengthened (carve-out: never touch display/visibility).
-        '.memo-sound{width:36px!important;height:36px!important;'
+        '.memo-sound{background:${_hex(AppTheme.card)}!important;'
+        'color:${_hex(AppTheme.ink800)}!important;'
+        'box-shadow:4px 4px 9px rgba(166,174,189,0.48), '
+        '-4px -4px 9px rgba(255,255,255,0.9)!important;'
+        'border:1px solid rgba(255,255,255,0.72)!important;'
+        'width:36px!important;height:36px!important;'
         'border-radius:50%!important;'
         'padding:0!important;display:inline-flex;'
         'align-items:center!important;'
         'justify-content:center!important;font-size:16px!important;}'
         '.cloze{font-weight:bold!important;'
-        'color:${_hex(AppTheme.accent)}!important;}'
+        'color:${_hex(AppTheme.ink900)}!important;}'
         '.memo-type-answer{display:block;margin:8px 0!important;}'
         '.memo-type-given{display:block;}'
         '.memo-type-correct{display:block;margin-top:4px!important;'
-        'color:${_hex(AppTheme.accent)}!important;}'
+        'color:${_hex(AppTheme.ink900)}!important;}'
         '</style>';
     final headClose = html.indexOf('</head>');
     if (headClose >= 0) {

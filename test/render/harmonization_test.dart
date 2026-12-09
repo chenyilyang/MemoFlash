@@ -7,16 +7,31 @@ import 'package:memojourney/render/harmonization.dart';
 // round sound buttons, cloze emphasis, answer-comparison spacing.
 // Still exactly one injected block; template structure, field
 // order, scripts and interactions are untouched.
-// R7 re-token + strong unification: card white, text ink, no
-// gradient; the study card alone carries a rounded shadow wrap
-// (2026-11-03 fix); `!important` only on the generic `button`
-// rule and app-owned classes (`.memo-*`, `.cloze`) — never on
-// template classes, span colors, or display/visibility.
+// Draft E re-token + strong unification: surface page (#e7ebf0),
+// card surface (#eaeff4), ink-900 text (#181a20), 26px card
+// radius, raisedLg neumorphic shadow (no !important), dark
+// capsule button, round neumorphic sound button, ink-series type
+// border, ink-900 cloze/correct, no gradient; `!important` only
+// on the generic `button` rule and app-owned classes (`.memo-*`,
+// `.cloze`) — never on template classes, span colors, or
+// display/visibility.
 String _harmonizationBlock(String html) {
   final start = html.indexOf('<style data-memojourney-harmonization>');
   expect(start, isNot(-1), reason: 'harmonization block must be present');
   final end = html.indexOf('</style>', start);
   return html.substring(start, end);
+}
+
+const _raisedLg =
+    '10px 12px 24px rgba(166,174,189,0.58), -9px -9px 22px rgba(255,255,255,0.92)';
+const _raisedSm =
+    '4px 4px 9px rgba(166,174,189,0.48), -4px -4px 9px rgba(255,255,255,0.9)';
+
+String _rule(String block, String selector) {
+  final start = block.indexOf(selector);
+  expect(start, isNot(-1), reason: 'rule $selector must be present');
+  final end = block.indexOf('}', start);
+  return block.substring(start, end + 1);
 }
 
 void main() {
@@ -67,14 +82,16 @@ void main() {
     expect(block, contains('padding:0'));
   });
 
-  test('cloze deletions are bold and use the chrome accent color', () {
+  test('cloze deletions are bold and use ink-900', () {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
     expect(block, contains('.cloze{'));
-    expect(block, contains('font-weight:bold'));
-    // AppTheme.accent (#1B6E66) as the data accent.
-    expect(block, contains('#1b6e66'));
+    final cloze = _rule(block, '.cloze{');
+    expect(cloze, contains('font-weight:bold'));
+    // AppTheme.ink900 (#181A20) monochrome emphasis.
+    expect(cloze, contains('#181a20'));
+    expect(block.contains('#1b6e66'), isFalse);
   });
 
   test('answer comparison puts given and correct answers on separate lines', () {
@@ -89,21 +106,25 @@ void main() {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('html{background:#f3f7f4'));
-    expect(block, contains('background:#ffffff'));
-    expect(block, contains('border-radius:22px'));
-    expect(block, contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)'));
-    expect(block.contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)!important'), isFalse);
+    expect(block, contains('html{background:#e7ebf0'));
+    expect(block, contains('body{background:#e7ebf0'));
+    expect(block, contains('.card{background:#eaeff4'));
+    expect(block, contains('border-radius:26px'));
+    expect(block, contains('box-shadow:$_raisedLg'));
+    expect(block.contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)'), isFalse);
+    expect(block.contains('box-shadow:$_raisedLg!important'), isFalse);
   });
 
   test('R7: block uses new tokens and strong unification', () {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('#1b6e66'));
+    expect(block, contains('#1b1e24'));
+    expect(block, contains('#f7f9fc'));
     expect(block, contains('!important'));
     expect(block.contains('linear-gradient'), isFalse);
-    expect(block, contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)'));
+    expect(block.contains('#1b6e66'), isFalse);
+    expect(block, contains('box-shadow:$_raisedLg'));
   });
 
   test('R7: french conjugation colors survive', () {
@@ -171,11 +192,37 @@ void main() {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('background:#ffffff'));
-    expect(block, contains('color:#1f201d'));
-    expect(block, contains('border-radius:22px'));
-    expect(block, contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)'));
-    expect(block, contains('button{background:#1b6e66!important;'));
+    expect(block, contains('background:#e7ebf0'));
+    expect(block, contains('background:#eaeff4'));
+    expect(block, contains('color:#181a20'));
+    expect(block, contains('border-radius:26px'));
+    expect(block, contains('button{background:#1b1e24!important;'));
+    expect(block, contains('box-shadow:$_raisedLg'));
     expect(block.contains('linear-gradient'), isFalse);
+  });
+
+  test('E7: sound button is a round neumorphic button', () {
+    final block = _harmonizationBlock(
+      Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
+    );
+    final sound = _rule(block, '.memo-sound{');
+    expect(sound, contains('background:#eaeff4!important'));
+    expect(sound, contains('color:#22252c!important'));
+    expect(sound, contains('box-shadow:$_raisedSm!important'));
+    expect(sound, contains('border:1px solid rgba(255,255,255,0.72)!important'));
+    expect(sound, contains('border-radius:50%'));
+    expect(sound, contains('display:inline-flex'));
+    expect(sound.contains('display:inline-flex!important'), isFalse);
+  });
+
+  test('E7: type input border is ink-series, cloze and correct answers are ink-900', () {
+    final block = _harmonizationBlock(
+      Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
+    );
+    expect(_rule(block, '.memo-type{'), contains('border:1.5px solid #aeb4c0!important'));
+    expect(_rule(block, '.cloze{'), contains('color:#181a20!important'));
+    expect(_rule(block, '.memo-type-correct{'), contains('color:#181a20!important'));
+    expect(block.contains('#1b6e66'), isFalse);
+    expect(block.contains('#c8ddd2'), isFalse);
   });
 }

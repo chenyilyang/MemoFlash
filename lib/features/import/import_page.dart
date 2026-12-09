@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../data/anki_database.dart';
 import '../../import/apkg_importer.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/pressable.dart';
 
 /// Picks one `.apkg` file, or null when the user cancels.
 /// Injectable seam: production passes [pickApkgFile]; widget tests
@@ -166,39 +167,55 @@ class _ImportPageState extends State<ImportPage> {
   }
 
   Widget _idleBody() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Text(
-          '从 .apkg 文件导入牌组',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-        ),
-        const SizedBox(height: 8),
-        const Text('支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。'),
-        const SizedBox(height: 24),
-        const Text(
-          '牌组文件',
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-            color: AppTheme.ink,
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: AppTheme.insetMd,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '从 .apkg 文件导入牌组',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
           ),
-        ),
-        const SizedBox(height: 8),
-        _pickButton(),
-      ],
+          const SizedBox(height: 8),
+          const Text('支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。'),
+          const SizedBox(height: 24),
+          const Text(
+            '牌组文件',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: AppTheme.ink900,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _pickButton(),
+        ],
+      ),
     );
   }
 
   Widget _importingBody() {
-    return Column(
-      children: [
-        const SizedBox(height: 48),
-        const CircularProgressIndicator(),
-        const SizedBox(height: 16),
-        Text('正在导入${_fileName == null ? '…' : '：$_fileName'}'),
-        const Text('大文件导入需要一些时间，请勿退出'),
-      ],
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+        boxShadow: AppTheme.insetMd,
+      ),
+      child: Column(
+        children: [
+          const SizedBox(height: 48),
+          const CircularProgressIndicator(),
+          const SizedBox(height: 16),
+          Text('正在导入${_fileName == null ? '…' : '：$_fileName'}'),
+          const Text('大文件导入需要一些时间，请勿退出'),
+        ],
+      ),
     );
   }
 
@@ -207,37 +224,46 @@ class _ImportPageState extends State<ImportPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: AppTheme.tonalPanel,
-            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-            border: Border.all(color: AppTheme.border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '导入完成',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(
+              color: AppTheme.ink900,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: const Text(
+              '导入完成',
+              style: TextStyle(
+                color: AppTheme.primaryButtonText,
+                fontWeight: FontWeight.w800,
               ),
-              const SizedBox(height: 12),
-              Text('笔记 ${report.importedNotes} 条',
-                  style: AppTheme.tabularFigure()),
-              Text('卡片 ${report.importedCards} 张',
-                  style: AppTheme.tabularFigure()),
-              Text('音频 ${report.mediaAudio} 个',
-                  style: AppTheme.tabularFigure()),
-              Text('图片 ${report.mediaImages} 张',
-                  style: AppTheme.tabularFigure()),
-              Text('子牌组 ${report.subdeckCount} 个',
-                  style: AppTheme.tabularFigure()),
-              Text('缺失媒体 ${report.missingMedia} 个',
-                  style: AppTheme.tabularFigure()),
-              Text('跳过 ${report.skipped} 张',
-                  style: AppTheme.tabularFigure()),
-            ],
+            ),
           ),
+        ),
+        const SizedBox(height: 12),
+        GridView(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: EdgeInsets.zero,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 3,
+            mainAxisSpacing: 9,
+            crossAxisSpacing: 9,
+            mainAxisExtent: 64,
+          ),
+          children: [
+            _metricCell('笔记 ${report.importedNotes} 条'),
+            _metricCell('卡片 ${report.importedCards} 张'),
+            _metricCell('音频 ${report.mediaAudio} 个'),
+            _metricCell('图片 ${report.mediaImages} 张'),
+            _metricCell('子牌组 ${report.subdeckCount} 个'),
+            _metricCell(
+              '缺失媒体 ${report.missingMedia} 个',
+              highlightLeft: report.missingMedia > 0,
+            ),
+            _metricCell('跳过 ${report.skipped} 张'),
+          ],
         ),
         const SizedBox(height: 24),
         Center(
@@ -253,6 +279,24 @@ class _ImportPageState extends State<ImportPage> {
     );
   }
 
+  Widget _metricCell(String label, {bool highlightLeft = false}) {
+    return Container(
+      alignment: Alignment.centerLeft,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: AppTheme.insetSm,
+        border: highlightLeft
+            ? const Border(
+                left: BorderSide(color: AppTheme.ink800, width: 3),
+              )
+            : null,
+      ),
+      child: Text(label, style: AppTheme.tabularFigure()),
+    );
+  }
+
   Widget _errorBody() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -260,9 +304,12 @@ class _ImportPageState extends State<ImportPage> {
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: AppTheme.tonalPanel,
-            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-            border: Border.all(color: AppTheme.border),
+            color: AppTheme.surface,
+            borderRadius: BorderRadius.circular(15),
+            boxShadow: AppTheme.insetSm,
+            border: const Border(
+              left: BorderSide(color: AppTheme.ink800, width: 3),
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -292,22 +339,25 @@ class _ImportPageState extends State<ImportPage> {
   }
 
   Widget _pickButton() {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: _state == _ImportState.importing ? null : _pickAndImport,
-        borderRadius: BorderRadius.circular(999),
+    return Pressable(
+      onTap: _state == _ImportState.importing ? null : _pickAndImport,
+      builder: (context, pressed) => Transform.scale(
+        scale: pressed ? 0.98 : 1.0,
         child: Container(
           height: 40,
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(horizontal: 24),
-          decoration: const BoxDecoration(
-            color: AppTheme.accent,
-            borderRadius: BorderRadius.all(Radius.circular(999)),
+          decoration: BoxDecoration(
+            gradient: AppTheme.primaryButtonGradient,
+            border: Border.all(color: AppTheme.primaryButtonBorder),
+            borderRadius: BorderRadius.circular(999),
+            boxShadow: pressed
+                ? AppTheme.primaryPressedShadow
+                : AppTheme.raisedSm,
           ),
           child: const Text(
             '选择 .apkg 文件',
-            style: TextStyle(color: Colors.white, fontSize: 16),
+            style: TextStyle(color: AppTheme.primaryButtonText, fontSize: 16),
           ),
         ),
       ),

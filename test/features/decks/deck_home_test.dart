@@ -11,6 +11,7 @@ import 'package:memojourney/data/repositories.dart';
 import 'package:memojourney/features/decks/deck_home.dart';
 import 'package:memojourney/features/stats/stats.dart';
 import 'package:memojourney/import/apkg_importer.dart';
+import 'package:memojourney/theme/app_theme.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 
 /// Start of the local calendar day [daysAgo] days before [now].
@@ -360,6 +361,136 @@ void main() {
       await tester.pumpWidget(deckHomeWithQueue(reviewed: 26, total: 68));
       expect(find.text('26'), findsOneWidget);
       expect(find.text('42'), findsOneWidget);
+    });
+  });
+
+  group('Draft E (E2): hero card, count tiles, start review button', () {
+    testWidgets(
+        'hero title shows due count with heroTitle style and keeps greeting eyebrow',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'GRE'),
+                total: 52,
+                due: 42,
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(find.text('早上好'), findsOneWidget);
+      final titleFinder = find.text('今天有 42 张待复习');
+      expect(titleFinder, findsOneWidget);
+      final titleText = tester.widget<Text>(titleFinder);
+      expect(titleText.style, AppTheme.heroTitle);
+    });
+
+    testWidgets('four count tiles show distinct values and inset styling',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'D1'),
+                total: 10,
+                due: 4,
+                newCount: 2,
+              ),
+              DeckProgress(
+                deck: Deck(id: 2, name: 'D2'),
+                total: 15,
+                due: 3,
+                newCount: 4,
+              ),
+              DeckProgress(
+                deck: Deck(id: 3, name: 'D3'),
+                total: 20,
+                due: 5,
+                newCount: 1,
+              ),
+            ],
+            queueReviewed: 50,
+            queueTotal: 110,
+          ),
+        ),
+      );
+      expect(find.text('待复习'), findsOneWidget);
+      expect(find.text('新卡'), findsOneWidget);
+      expect(find.text('牌组'), findsOneWidget);
+      expect(find.text('已完成'), findsOneWidget);
+
+      expect(find.text('12'), findsOneWidget);
+      expect(find.text('7'), findsOneWidget);
+      expect(find.text('3'), findsOneWidget);
+      expect(find.text('33'), findsOneWidget);
+
+      final tileContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('待复习'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final decoration = tileContainer.decoration as BoxDecoration?;
+      expect(decoration, isNotNull);
+      expect(decoration!.color, AppTheme.surface);
+      expect(decoration.borderRadius, BorderRadius.circular(AppTheme.panelRadius));
+      expect(decoration.boxShadow, AppTheme.insetSm);
+    });
+
+    testWidgets('start review button opens first deck with due > 0 when due > 0',
+        (tester) async {
+      Deck? opened;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'Done'),
+                total: 10,
+                due: 0,
+              ),
+              DeckProgress(
+                deck: Deck(id: 2, name: 'FirstDue'),
+                total: 10,
+                due: 5,
+              ),
+              DeckProgress(
+                deck: Deck(id: 3, name: 'SecondDue'),
+                total: 10,
+                due: 3,
+              ),
+            ],
+            onOpenDeck: (d) => opened = d,
+          ),
+        ),
+      );
+      final buttonFinder = find.text('开始复习');
+      expect(buttonFinder, findsOneWidget);
+      await tester.tap(buttonFinder);
+      await tester.pump();
+      expect(opened?.name, 'FirstDue');
+      expect(opened?.id, 2);
+    });
+
+    testWidgets('start review button is hidden when due == 0', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'Done'),
+                total: 10,
+                due: 0,
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(find.text('开始复习'), findsNothing);
     });
   });
 

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide Card;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,7 @@ import 'package:memojourney/data/models.dart';
 import 'package:memojourney/data/repositories.dart';
 import 'package:memojourney/features/stats/stats.dart';
 import 'package:memojourney/features/stats/stats_page.dart';
+import 'package:memojourney/theme/app_theme.dart';
 
 void main() {
   testWidgets('renders streak, points, mastered and progress',
@@ -184,6 +186,128 @@ void main() {
         await pumpUntil(tester, find.text('今日已复习 0 张 · 待复习 1 张'));
       });
       expect(find.text('今日已复习 0 张 · 待复习 1 张'), findsOneWidget);
+    });
+  });
+
+  group('Draft E reskin', () {
+    const sampleStats = Stats(
+      dayStreak: 5,
+      mastered: 120,
+      points: 42,
+      reviewedToday: 8,
+      totalReviews: 42,
+    );
+    const zeroStats = Stats(
+      dayStreak: 0,
+      mastered: 0,
+      points: 0,
+      reviewedToday: 0,
+      totalReviews: 0,
+    );
+
+    testWidgets('streak renders 46px w900 tabular', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: sampleStats, dueToday: 12),
+        ),
+      );
+      final streak = tester.widget<Text>(find.text('5'));
+      expect(streak.style?.fontSize, 46);
+      expect(streak.style?.fontWeight, FontWeight.w900);
+      expect(
+        streak.style?.fontFeatures,
+        contains(const FontFeature.tabularFigures()),
+      );
+    });
+
+    testWidgets('ring shows progress', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: sampleStats, dueToday: 12),
+        ),
+      );
+      final rings = tester
+          .widgetList<CircularProgressIndicator>(
+            find.byType(CircularProgressIndicator),
+          )
+          .toList();
+      expect(rings, hasLength(2));
+      final fillRings = rings.where(
+        (r) =>
+            r.value != null &&
+            (r.value! - 0.4).abs() < 1e-9 &&
+            r.valueColor?.value == AppTheme.ink900,
+      );
+      expect(fillRings, hasLength(1));
+      expect(find.text('40%'), findsOneWidget);
+    });
+
+    testWidgets('2x2 data boxes', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: sampleStats, dueToday: 12),
+        ),
+      );
+      expect(find.text('积分'), findsOneWidget);
+      expect(find.text('已掌握'), findsOneWidget);
+      expect(find.text('今日已复习'), findsOneWidget);
+      expect(find.text('待复习'), findsOneWidget);
+
+      final dataBoxes =
+          tester.widgetList<Container>(find.byType(Container)).where((c) {
+        final decoration = c.decoration;
+        return decoration is BoxDecoration &&
+            decoration.color == AppTheme.card &&
+            listEquals(decoration.boxShadow, AppTheme.raisedSm);
+      });
+      expect(dataBoxes, hasLength(4));
+    });
+
+    testWidgets('progress bar restyled', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: sampleStats, dueToday: 12),
+        ),
+      );
+      final bar = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(bar.valueColor?.value, AppTheme.ink800);
+
+      final insetTracks =
+          tester.widgetList<Container>(find.byType(Container)).where((c) {
+        final decoration = c.decoration;
+        return decoration is BoxDecoration &&
+            listEquals(decoration.boxShadow, AppTheme.insetSm);
+      });
+      expect(insetTracks, hasLength(1));
+    });
+
+    testWidgets('dash case', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: zeroStats, dueToday: 0),
+        ),
+      );
+      final dash = tester.widget<Text>(find.text('—'));
+      expect(dash.style?.color, AppTheme.ink500);
+      expect(dash.style?.fontSize, 46);
+      expect(dash.style?.fontWeight, FontWeight.w900);
+      expect(find.text('0%'), findsOneWidget);
+    });
+
+    testWidgets('grid values stay regular-weight tabular', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: StatsPage(stats: zeroStats, dueToday: 0),
+        ),
+      );
+      final zero = tester.widget<Text>(find.text('0').first);
+      expect(zero.style?.fontWeight, FontWeight.w400);
+      expect(
+        zero.style?.fontFeatures,
+        contains(const FontFeature.tabularFigures()),
+      );
     });
   });
 }

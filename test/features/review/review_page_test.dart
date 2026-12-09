@@ -15,6 +15,8 @@ import 'package:memojourney/import/apkg_importer.dart';
 import 'package:memojourney/media/media_store.dart';
 import 'package:memojourney/render/bridge.dart';
 import 'package:memojourney/scheduling/fsrs6.dart';
+import 'package:memojourney/theme/app_theme.dart';
+import 'package:memojourney/theme/pressable.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -404,29 +406,208 @@ void main() {
     expect(find.textContaining('10 分钟'), findsOneWidget);
   });
 
-  testWidgets('grading is one segmented row with near-black selection',
+  testWidgets('grading is four neumorphic buttons with Good emphasized',
       (tester) async {
     final session =
         await _pumpReviewPageWithAnswerShown(tester, mediaDir);
-    expect(find.byType(SegmentedButton), findsOneWidget);
+    expect(find.byType(SegmentedButton), findsNothing);
+    expect(find.text('重来'), findsOneWidget);
+    expect(find.text('困难'), findsOneWidget);
+    expect(find.text('良好'), findsOneWidget);
+    expect(find.text('容易'), findsOneWidget);
+
+    final goodContainer =
+        tester.widget<Container>(find.byKey(const ValueKey('rate-good')));
+    expect(goodContainer.decoration, isA<BoxDecoration>());
+    final goodDecoration = goodContainer.decoration! as BoxDecoration;
+    expect(goodDecoration.gradient, AppTheme.primaryButtonGradient);
+    final goodLabel = tester.widget<Text>(
+      find.descendant(
+        of: find.byKey(const ValueKey('rate-good')),
+        matching: find.text('良好'),
+      ),
+    );
+    expect(goodLabel.style?.color, AppTheme.primaryButtonText);
+
+    final againContainer =
+        tester.widget<Container>(find.byKey(const ValueKey('rate-again')));
+    expect(againContainer.decoration, isA<BoxDecoration>());
+    final againDecoration = againContainer.decoration! as BoxDecoration;
+    expect(againDecoration.gradient, isNot(AppTheme.primaryButtonGradient));
+    expect(againDecoration.boxShadow, AppTheme.raisedSm);
+
     await tester.tap(find.text('良好'));
     await tester.pump();
-    final bar =
-        tester.widget<SegmentedButton>(find.byType(SegmentedButton));
-    expect(bar.selected, {'良好'});
     expect(session.graded, [Rating.good]);
   });
 
-  testWidgets('grading bar is disabled while a grade is in flight',
+  testWidgets('grading bar locks and fades while a grade is in flight',
       (tester) async {
     final session =
         await _pumpReviewPageWithAnswerShown(tester, mediaDir);
     session.gradingOverride = true;
     session.notifyListeners();
     await tester.pump();
-    final bar =
-        tester.widget<SegmentedButton>(find.byType(SegmentedButton));
-    expect(bar.onSelectionChanged, isNull);
+
+    final opacity = tester.widget<Opacity>(
+      find.ancestor(
+        of: find.text('良好'),
+        matching: find.byType(Opacity),
+      ),
+    );
+    expect(opacity.opacity, 0.48);
+
+    final pressable = tester.widget<Pressable>(
+      find.ancestor(
+        of: find.text('良好'),
+        matching: find.byType(Pressable),
+      ),
+    );
+    expect(pressable.onTap, isNull);
+
+    await tester.tap(find.text('良好'));
+    await tester.pump();
+    expect(session.graded, isEmpty);
+  });
+
+  testWidgets('deck capsule is an inset pill in the AppBar', (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+
+    final pillFinder = find.byKey(const ValueKey('deck-pill'));
+    expect(pillFinder, findsOneWidget);
+    final pill = tester.widget<Container>(pillFinder);
+    expect(pill.decoration, isA<BoxDecoration>());
+    final decoration = pill.decoration! as BoxDecoration;
+    expect(decoration.boxShadow, AppTheme.insetSm);
+    expect(
+      decoration.borderRadius,
+      BorderRadius.circular(AppTheme.controlRadius),
+    );
+    expect(
+      find.descendant(of: pillFinder, matching: find.text('Test')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: pillFinder, matching: find.text('待复习 1 · 新卡 0')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('progress track is an inset slot with a dark fill',
+      (tester) async {
+    final session = await _buildTwoCardSession(mediaDir: mediaDir);
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+
+    final track = tester.widget<Container>(
+      find.byKey(const ValueKey('review-progress-track')),
+    );
+    expect(track.decoration, isA<BoxDecoration>());
+    final trackDecoration = track.decoration! as BoxDecoration;
+    expect(trackDecoration.boxShadow, AppTheme.insetSm);
+
+    final fillBefore = tester.widget<FractionallySizedBox>(
+      find.byKey(const ValueKey('review-progress-fill')),
+    );
+    expect(fillBefore.widthFactor, 0.0);
+
+    await tester.tap(find.text('显示答案'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('良好'));
+    await tester.pumpAndSettle();
+
+    final fillAfter = tester.widget<FractionallySizedBox>(
+      find.byKey(const ValueKey('review-progress-fill')),
+    );
+    expect(fillAfter.widthFactor, 0.5);
+  });
+
+  testWidgets('show-answer is a full-width dark pill button', (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+
+    final button = tester.widget<Container>(
+      find.byKey(const ValueKey('show-answer-button')),
+    );
+    expect(button.decoration, isA<BoxDecoration>());
+    final decoration = button.decoration! as BoxDecoration;
+    expect(decoration.gradient, AppTheme.primaryButtonGradient);
+    expect(
+      decoration.borderRadius,
+      BorderRadius.circular(AppTheme.controlRadius),
+    );
+
+    await tester.tap(find.text('显示答案'));
+    await tester.pumpAndSettle();
+    expect(find.text('良好'), findsOneWidget);
+  });
+
+  testWidgets('rate button shows the inset pressed state while held',
+      (tester) async {
+    final session =
+        await _pumpReviewPageWithAnswerShown(tester, mediaDir);
+
+    BoxDecoration decorationOf() =>
+        tester.widget<Container>(find.byKey(const ValueKey('rate-good')))
+            .decoration! as BoxDecoration;
+    expect(decorationOf().boxShadow, AppTheme.raisedSm);
+
+    final gesture =
+        await tester.startGesture(tester.getCenter(find.text('良好')));
+    await tester.pump();
+    expect(decorationOf().boxShadow, AppTheme.insetSm);
+
+    await gesture.up();
+    await tester.pump();
+    expect(session.graded, [Rating.good]);
+  });
+
+  testWidgets('show-answer shows the reduced pressed shadow while held',
+      (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+
+    BoxDecoration decorationOf() =>
+        tester.widget<Container>(
+          find.byKey(const ValueKey('show-answer-button')),
+        ).decoration! as BoxDecoration;
+    expect(decorationOf().boxShadow, AppTheme.raisedSm);
+
+    final gesture =
+        await tester.startGesture(tester.getCenter(find.text('显示答案')));
+    await tester.pump();
+    expect(decorationOf().boxShadow, AppTheme.primaryPressedShadow);
+
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('良好'), findsOneWidget);
   });
 
   testWidgets('no comparison card below input', (tester) async {

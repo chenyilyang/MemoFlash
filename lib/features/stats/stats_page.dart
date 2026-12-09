@@ -10,13 +10,18 @@ import '../../theme/app_theme.dart';
 import '../decks/deck_home.dart';
 import 'stats.dart';
 
-/// Statistics page (统计 tab body): bare regular-weight tabular
-/// figures (Day Streak / Points / Words Mastered) plus today's
-/// progress. True zeros print as `0`; a figure with no data behind
-/// it prints as a grey dash. RUL-10: Day Streak is the dash case —
-/// with no review history (`totalReviews == 0`) there is no streak
-/// to report, so it prints a muted `—`; otherwise it prints the
-/// number, including a lapsed streak of 0.
+/// Statistics page (统计 tab body) using the Draft E layout:
+/// - Hero card with a giant tabular streak figure and a circular
+///   progress ring for today's progress.
+/// - 2×2 stat boxes displaying regular-weight tabular figures
+///   (Points / Words Mastered / Reviewed Today / Due Today).
+/// - Inset progress track panel for today's review progress.
+///
+/// True zeros print as `0`; a figure with no data behind it prints
+/// as a grey dash. RUL-10: Day Streak is the dash case — with no
+/// review history (`totalReviews == 0`) there is no streak to
+/// report, so it prints a muted `—`; otherwise it prints the number,
+/// including a lapsed streak of 0.
 ///
 /// [dueToday] is the number of cards still due today across all
 /// decks; today's progress is reviewed / (reviewed + due). With
@@ -34,46 +39,197 @@ class StatsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDash = stats.totalReviews == 0;
+    final percent = (progress * 100).round();
+
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(AppTheme.cardPadding),
       children: [
+        Container(
+          padding: const EdgeInsets.all(AppTheme.cardPadding),
+          decoration: BoxDecoration(
+            color: AppTheme.card,
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            boxShadow: AppTheme.raisedLg,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '连续天数',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.ink500,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    // RUL-10: no review history means no streak exists to
+                    // report, so the figure is undefined (muted dash), not
+                    // a zero. A lapsed streak (reviews exist, chain broke)
+                    // is a measured zero and still renders as a number.
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Text(
+                          isDash ? '—' : '${stats.dayStreak}',
+                          style: AppTheme.tabularFigure(fontSize: 46).copyWith(
+                            fontWeight: FontWeight.w900,
+                            color: isDash ? AppTheme.ink500 : AppTheme.ink900,
+                          ),
+                        ),
+                        if (!isDash) ...[
+                          const SizedBox(width: 4),
+                          const Text(
+                            '天',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              color: AppTheme.ink700,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '累计复习 ${stats.totalReviews} 次',
+                      style: AppTheme.tabularFigure(fontSize: 13).copyWith(
+                        color: AppTheme.ink500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Container(
+                width: 104,
+                height: 104,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: AppTheme.surface,
+                  boxShadow: AppTheme.raisedMd,
+                ),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    const SizedBox(
+                      width: 92,
+                      height: 92,
+                      child: CircularProgressIndicator(
+                        value: 1.0,
+                        strokeWidth: 8,
+                        valueColor: AlwaysStoppedAnimation<Color>(
+                          AppTheme.ringTrack,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 92,
+                      height: 92,
+                      child: CircularProgressIndicator(
+                        value: progress,
+                        strokeWidth: 8,
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                          AppTheme.ink900,
+                        ),
+                      ),
+                    ),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$percent%',
+                          style: AppTheme.tabularFigure(fontSize: 17).copyWith(
+                            fontWeight: FontWeight.w900,
+                            color: AppTheme.ink900,
+                          ),
+                        ),
+                        const Text(
+                          '今日进度',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.ink500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: AppTheme.gap),
         Row(
           children: [
-            // RUL-10: no review history means no streak exists to
-            // report, so the figure is undefined (muted dash), not
-            // a zero. A lapsed streak (reviews exist, chain broke)
-            // is a measured zero and still renders as a number.
-            _StatCell(
-              label: '连续天数',
-              value:
-                  stats.totalReviews == 0 ? '—' : '${stats.dayStreak}',
-              valueColor:
-                  stats.totalReviews == 0 ? AppTheme.muted : null,
+            Expanded(
+              child: _StatCell(label: '积分', value: '${stats.points}'),
             ),
             const SizedBox(width: 12),
-            _StatCell(label: '积分', value: '${stats.points}'),
-            const SizedBox(width: 12),
-            _StatCell(label: '已掌握', value: '${stats.mastered}'),
+            Expanded(
+              child: _StatCell(label: '已掌握', value: '${stats.mastered}'),
+            ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: _StatCell(
+                label: '今日已复习',
+                value: '${stats.reviewedToday}',
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _StatCell(label: '待复习', value: '$dueToday'),
+            ),
+          ],
+        ),
+        const SizedBox(height: AppTheme.gap),
         Container(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(AppTheme.cardPadding),
           decoration: BoxDecoration(
-            color: AppTheme.tonalPanel,
-            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-            border: Border.all(color: AppTheme.border),
+            color: AppTheme.card,
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+            boxShadow: AppTheme.raisedMd,
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('今日已复习 ${stats.reviewedToday} 张 · 待复习 $dueToday 张'),
-              const SizedBox(height: 8),
-              LinearProgressIndicator(
-                value: progress,
-                backgroundColor: AppTheme.border,
-                valueColor:
-                    const AlwaysStoppedAnimation<Color>(AppTheme.accent),
+              Text(
+                '今日已复习 ${stats.reviewedToday} 张 · 待复习 $dueToday 张',
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: AppTheme.ink700,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                height: 8,
+                padding: const EdgeInsets.all(1.5),
+                decoration: BoxDecoration(
+                  color: AppTheme.surface,
+                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+                  boxShadow: AppTheme.insetSm,
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+                  child: LinearProgressIndicator(
+                    value: progress,
+                    backgroundColor: Colors.transparent,
+                    minHeight: 5,
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                      AppTheme.ink800,
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
@@ -84,36 +240,38 @@ class StatsPage extends StatelessWidget {
 }
 
 class _StatCell extends StatelessWidget {
-  const _StatCell({required this.label, required this.value, this.valueColor});
+  const _StatCell({required this.label, required this.value});
 
   final String label;
   final String value;
 
-  /// Optional value color override (e.g. muted for the RUL-10 dash);
-  /// null keeps the default inherited ink.
-  final Color? valueColor;
-
   @override
   Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: AppTheme.tonalPanel,
-          borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-          border: Border.all(color: AppTheme.border),
-        ),
-        child: Column(
-          children: [
-            Text(
-              value,
-              style: AppTheme.tabularFigure(fontSize: 20)
-                  .copyWith(color: valueColor),
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+        boxShadow: AppTheme.raisedSm,
+      ),
+      child: Column(
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.ink500,
             ),
-            const SizedBox(height: 4),
-            Text(label),
-          ],
-        ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            value,
+            style: AppTheme.tabularFigure(fontSize: 24).copyWith(
+              color: AppTheme.ink900,
+            ),
+          ),
+        ],
       ),
     );
   }

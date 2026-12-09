@@ -3,19 +3,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:memojourney/theme/app_shell.dart';
 import 'package:memojourney/theme/app_theme.dart';
 
+const List<Widget> _testTabs = <Widget>[
+  Center(child: Text('牌组首页页')),
+  Center(child: Text('复习页')),
+  Center(child: Text('统计页')),
+  Center(child: Text('导入页')),
+  Center(child: Text('我的页')),
+];
+
 void main() {
   testWidgets('tapping a tab switches the app bar title', (tester) async {
+    expect(
+      AppShell.tabLabels,
+      const <String>['牌组首页', '复习', '统计', '导入', '我的'],
+    );
+    expect(
+      AppShell.tabIcons,
+      const <IconData>[
+        Icons.layers,
+        Icons.school,
+        Icons.bar_chart,
+        Icons.download,
+        Icons.person,
+      ],
+    );
+
     await tester.pumpWidget(
       const MaterialApp(
-        home: AppShell(
-          tabs: <Widget>[
-            Center(child: Text('牌组首页页')),
-            Center(child: Text('复习页')),
-            Center(child: Text('统计页')),
-            Center(child: Text('导入页')),
-            Center(child: Text('我的页')),
-          ],
-        ),
+        home: AppShell(tabs: _testTabs),
       ),
     );
     // Before the tap the app bar title and the nav-bar label both
@@ -38,13 +53,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: AppShell(
-          tabs: const <Widget>[
-            Center(child: Text('牌组首页页')),
-            Center(child: Text('复习页')),
-            Center(child: Text('统计页')),
-            Center(child: Text('导入页')),
-            Center(child: Text('我的页')),
-          ],
+          tabs: _testTabs,
           reviewHostVisible: reviewVisible,
         ),
       ),
@@ -58,58 +67,170 @@ void main() {
     expect(reviewVisible.value, isFalse);
   });
 
-  testWidgets('top bar carries elevation (top-bar exception)', (tester) async {
+  testWidgets('top bar is flat with surface background', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(
-        home: AppShell(
-          tabs: <Widget>[
-            Center(child: Text('牌组首页页')),
-            Center(child: Text('复习页')),
-            Center(child: Text('统计页')),
-            Center(child: Text('导入页')),
-            Center(child: Text('我的页')),
-          ],
-        ),
+        home: AppShell(tabs: _testTabs),
       ),
     );
     final appBar = tester.widget<AppBar>(find.byType(AppBar));
-    expect(appBar.backgroundColor, AppTheme.tonalPanel);
-    expect(appBar.elevation, 4.0);
+    expect(appBar.elevation, 0.0);
+    expect(appBar.backgroundColor, AppTheme.surface);
+    expect(appBar.scrolledUnderElevation, 0.0);
   });
 
-  testWidgets('no gradient survives in the shell', (tester) async {
-    // R1: the shell's top bar is a flat tint, not a gradient.
-    // Positive evidence first: the AppBar carries the flat tonal
-    // tint. Gradient is not a Widget, so scan Containers and
-    // DecoratedBoxes and assert none carries a BoxDecoration with
-    // a non-null gradient (the scan may legitimately find none at
-    // all once the shell is flat, so no isNotEmpty guard).
+  testWidgets(
+      'bottom navigation bar uses Draft E gradient shell and raised active icon base',
+      (tester) async {
     await tester.pumpWidget(
       const MaterialApp(
-        home: AppShell(
-          tabs: <Widget>[
-            Center(child: Text('牌组首页页')),
-            Center(child: Text('复习页')),
-            Center(child: Text('统计页')),
-            Center(child: Text('导入页')),
-            Center(child: Text('我的页')),
-          ],
-        ),
+        home: AppShell(tabs: _testTabs),
       ),
     );
-    final appBar = tester.widget<AppBar>(find.byType(AppBar));
-    expect(appBar.backgroundColor, AppTheme.tonalPanel);
-    for (final container in tester.widgetList<Container>(find.byType(Container))) {
+
+    final navBarFinder = find.byType(NavigationBar);
+    expect(navBarFinder, findsOneWidget);
+
+    final navBar = tester.widget<NavigationBar>(navBarFinder);
+    expect(navBar.height, 76.0);
+    expect(navBar.backgroundColor, Colors.transparent);
+
+    final containerAncestors = tester.widgetList<Container>(
+      find.ancestor(of: navBarFinder, matching: find.byType(Container)),
+    );
+    final hasGradientShell = containerAncestors.any((container) {
       final decoration = container.decoration;
+      if (decoration is! BoxDecoration) return false;
+      final gradient = decoration.gradient;
+      if (gradient is! LinearGradient || gradient.colors.length < 2) {
+        return false;
+      }
+      if (gradient.colors.first != const Color(0xFFE9EDF3) ||
+          gradient.colors.last != const Color(0xFFE2E7EE)) {
+        return false;
+      }
+      final border = decoration.border;
+      if (border is! Border) return false;
+      final top = border.top;
+      final isWhiteRgb = (top.color.toARGB32() & 0x00FFFFFF) == 0x00FFFFFF;
+      return top != BorderSide.none &&
+          top.width > 0 &&
+          isWhiteRgb &&
+          top.color.a > 0;
+    });
+    expect(hasGradientShell, isTrue);
+
+    final activeIconFinder = find.descendant(
+      of: navBarFinder,
+      matching: find.byIcon(AppShell.tabIcons[0]),
+    );
+    expect(activeIconFinder, findsOneWidget);
+
+    var foundRaisedIconBase = false;
+    tester.element(activeIconFinder).visitAncestorElements((element) {
+      final widget = element.widget;
+      if (widget is NavigationBar) {
+        return false;
+      }
+      if (widget is Container && widget.decoration is BoxDecoration) {
+        foundRaisedIconBase = true;
+        return false;
+      }
+      return true;
+    });
+    expect(foundRaisedIconBase, isTrue);
+  });
+
+  testWidgets('no deep-teal residue in the shell widget tree', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: AppShell(tabs: _testTabs),
+      ),
+    );
+
+    const deepTeal = Color.fromARGB(0xFF, 0x1B, 0x6E, 0x66);
+    final foundColors = <Color>[];
+
+    void collectBoxDecoration(Decoration? decoration) {
       if (decoration is BoxDecoration) {
-        expect(decoration.gradient, isNull);
+        if (decoration.color != null) foundColors.add(decoration.color!);
+        final gradient = decoration.gradient;
+        if (gradient != null) {
+          foundColors.addAll(gradient.colors);
+        }
+        final border = decoration.border;
+        if (border is Border) {
+          foundColors.addAll([
+            border.top.color,
+            border.right.color,
+            border.bottom.color,
+            border.left.color,
+          ]);
+        }
+        final shadows = decoration.boxShadow;
+        if (shadows != null) {
+          for (final shadow in shadows) {
+            foundColors.add(shadow.color);
+          }
+        }
       }
     }
-    for (final box in tester.widgetList<DecoratedBox>(find.byType(DecoratedBox))) {
-      final decoration = box.decoration;
-      if (decoration is BoxDecoration) {
-        expect(decoration.gradient, isNull);
+
+    for (final widget in tester.allWidgets) {
+      if (widget is Scaffold && widget.backgroundColor != null) {
+        foundColors.add(widget.backgroundColor!);
+      } else if (widget is AppBar) {
+        if (widget.backgroundColor != null) {
+          foundColors.add(widget.backgroundColor!);
+        }
+        if (widget.foregroundColor != null) {
+          foundColors.add(widget.foregroundColor!);
+        }
+        if (widget.shadowColor != null) {
+          foundColors.add(widget.shadowColor!);
+        }
+        if (widget.surfaceTintColor != null) {
+          foundColors.add(widget.surfaceTintColor!);
+        }
+      } else if (widget is NavigationBar) {
+        if (widget.backgroundColor != null) {
+          foundColors.add(widget.backgroundColor!);
+        }
+        if (widget.indicatorColor != null) {
+          foundColors.add(widget.indicatorColor!);
+        }
+        if (widget.shadowColor != null) {
+          foundColors.add(widget.shadowColor!);
+        }
+        if (widget.surfaceTintColor != null) {
+          foundColors.add(widget.surfaceTintColor!);
+        }
+      } else if (widget is Container) {
+        if (widget.color != null) foundColors.add(widget.color!);
+        collectBoxDecoration(widget.decoration);
+      } else if (widget is DecoratedBox) {
+        collectBoxDecoration(widget.decoration);
+      } else if (widget is ColoredBox) {
+        foundColors.add(widget.color);
+      } else if (widget is Material) {
+        if (widget.color != null) foundColors.add(widget.color!);
+        if (widget.shadowColor != null) foundColors.add(widget.shadowColor!);
+        if (widget.surfaceTintColor != null) {
+          foundColors.add(widget.surfaceTintColor!);
+        }
+      } else if (widget is Icon && widget.color != null) {
+        foundColors.add(widget.color!);
+      } else if (widget is IconTheme && widget.data.color != null) {
+        foundColors.add(widget.data.color!);
+      } else if (widget is Text && widget.style?.color != null) {
+        foundColors.add(widget.style!.color!);
+      } else if (widget is DefaultTextStyle && widget.style.color != null) {
+        foundColors.add(widget.style.color!);
+      } else if (widget is Divider && widget.color != null) {
+        foundColors.add(widget.color!);
       }
     }
+
+    expect(foundColors.where((c) => c == deepTeal), isEmpty);
   });
 }
