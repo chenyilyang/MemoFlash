@@ -1,0 +1,702 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:flutter/material.dart' hide Card;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:memojourney/data/anki_database.dart';
+import 'package:memojourney/data/models.dart';
+import 'package:memojourney/data/repositories.dart';
+import 'package:memojourney/features/decks/deck_home.dart';
+import 'package:memojourney/features/stats/stats.dart';
+import 'package:memojourney/import/apkg_importer.dart';
+import 'package:sqlite3/sqlite3.dart' as sqlite3;
+
+/// Start of the local calendar day [daysAgo] days before [now].
+DateTime _day(DateTime now, int daysAgo) {
+  final today = DateTime(now.year, now.month, now.day);
+  return today.subtract(Duration(days: daysAgo));
+}
+
+/// A revlog on [day] for card [cid] with interval [ivl] days.
+/// Anki revlog ids are epoch milliseconds, so later days sort later.
+Revlog _rev(int cid, DateTime day, {int ivl = 1, int ease = 3}) {
+  return Revlog(
+    id: day.millisecondsSinceEpoch + cid,
+    cid: cid,
+    ease: ease,
+    ivl: ivl,
+    type: 1,
+  );
+}
+
+void main() {
+  late AnkiDatabase db;
+
+  setUp(() {
+    db = AnkiDatabase(InMemoryDatabaseBackend());
+  });
+
+  tearDown(() async {
+    await db.close();
+  });
+
+  group('scope boundaries (ruling R5)', () {
+    test('create fills existing note type only', () {
+      final repo = NoteRepository(db);
+      expect(
+        () => repo.createInNewType(),
+        throwsA(isA<UnsupportedError>()),
+      );
+    });
+
+    test('edit changes fields only', () {
+      final repo = NoteRepository(db);
+      expect(
+        () => repo.editTemplate(),
+        throwsA(isA<UnsupportedError>()),
+      );
+    });
+  });
+
+  group('create / edit within existing types', () {
+    test('createInExistingType inserts when the type exists', () async {
+      await NoteTypeRepository(db).insert(
+        NoteType(id: 1000, name: 'Basic', fieldNames: const ['F', 'B']),
+      );
+      final id = await NoteRepository(db).createInExistingType(
+        Note(mid: 1, flds: 'hello\x1f你好'),
+      );
+      final stored = await NoteRepository(db).getById(id);
+      expect(stored, isNotNull);
+      expect(stored!.fields, ['hello', '你好']);
+    });
+
+    test('createInExistingType rejects an unknown model id', () async {
+      await expectLater(
+        NoteRepository(db).createInExistingType(
+          Note(mid: 99, flds: 'x'),
+        ),
+        throwsA(isA<ArgumentError>()),
+      );
+    });
+
+    test('updateFields changes flds only', () async {
+      final id = await NoteRepository(db).insert(
+        Note(mid: 1, guid: 'g1', tags: 'tag', flds: 'old\x1f旧'),
+      );
+      await NoteRepository(db).updateFields(id, 'new\x1f新');
+      final stored = await NoteRepository(db).getById(id);
+      expect(stored, isNotNull);
+      expect(stored!.flds, 'new\x1f新');
+      expect(stored.mid, 1);
+      expect(stored.guid, 'g1');
+      expect(stored.tags, 'tag');
+    });
+
+    test('updateFields on a missing note fails', () async {
+      await expectLater(
+        NoteRepository(db).updateFields(404, 'x'),
+        throwsA(isA<StateError>()),
+      );
+    });
+  });
+
+  group('Stats.from', () {
+    test('stats count streak and mastered', () {
+      final now = DateTime.now();
+      final logs = <Revlog>[
+        _rev(1, _day(now, 0)),
+        _rev(2, _day(now, 1)),
+        _rev(3, _day(now, 2)),
+        for (var cid = 10; cid < 130; cid++) _rev(cid, _day(now, 0), ivl: 30),
+        _rev(200, _day(now, 0), ivl: 5),
+      ];
+      final stats = Stats.from(logs, now: now);
+      expect(stats.dayStreak, 3);
+      expect(stats.mastered, 120);
+    });
+
+    test('streak breaks on a gap and goes stale', () {
+      final now = DateTime.now();
+      expect(
+        Stats.from([_rev(1, _day(now, 0)), _rev(2, _day(now, 3))], now: now)
+            .dayStreak,
+        1,
+      );
+      expect(
+        Stats.from([_rev(1, _day(now, 5))], now: now).dayStreak,
+        0,
+      );
+    });
+
+    test('mastered uses the latest revlog per card', () {
+      final now = DateTime.now();
+      final logs = <Revlog>[
+        _rev(1, _day(now, 2), ivl: 2),
+        _rev(1, _day(now, 0), ivl: 30),
+        _rev(2, _day(now, 2), ivl: 30),
+        _rev(2, _day(now, 0), ivl: 5),
+      ];
+      expect(Stats.from(logs, now: now).mastered, 1);
+    });
+
+    test('points count reviews, reviewedToday counts today', () {
+      final now = DateTime.now();
+      final logs = <Revlog>[
+        _rev(1, _day(now, 0)),
+        _rev(2, _day(now, 0)),
+        _rev(3, _day(now, 1)),
+      ];
+      final stats = Stats.from(logs, now: now);
+      expect(stats.totalReviews, 3);
+      expect(stats.points, 3);
+      expect(stats.reviewedToday, 2);
+    });
+  });
+
+  group('DeckProgress', () {
+    const todayAnkiDay = 100;
+    const nowSeconds = 1700000000;
+
+    test('due counting is type-aware (Task 7 anchor)', () {
+      final deck = Deck(id: 1, name: 'D');
+      final cards = <Card>[
+        const Card(id: 1, did: 1, type: 0, due: 0),
+        const Card(id: 2, did: 1, type: 2, due: 99),
+        const Card(id: 3, did: 1, type: 2, due: 101),
+        const Card(id: 4, did: 1, type: 3, due: nowSeconds - 60),
+        const Card(id: 5, did: 1, type: 3, due: nowSeconds + 3600),
+        const Card(id: 6, did: 1, type: 1, due: nowSeconds - 1),
+        const Card(id: 7, did: 1, type: 9, due: 99999),
+      ];
+      final progress = DeckProgress.summarize(
+        deck,
+        cards,
+        todayAnkiDay,
+        nowSeconds,
+      );
+      expect(progress.total, 7);
+      expect(progress.due, 5);
+      expect(progress.newCount, 1);
+      expect(progress.progress, closeTo(2 / 7, 0.001));
+    });
+
+    test('empty deck has zero progress', () {
+      final progress = DeckProgress.summarize(
+        Deck(id: 1, name: 'D'),
+        const [],
+        todayAnkiDay,
+        nowSeconds,
+      );
+      expect(progress.total, 0);
+      expect(progress.due, 0);
+      expect(progress.progress, 0.0);
+    });
+  });
+
+  group('deck tree', () {
+    test('subdecks group under their parent', () {
+      final summaries = <DeckProgress>[
+        DeckProgress(deck: Deck(id: 1, name: 'A'), total: 10, due: 2),
+        DeckProgress(deck: Deck(id: 2, name: 'A::B'), total: 4, due: 1),
+        DeckProgress(deck: Deck(id: 3, name: 'A::C'), total: 6, due: 1),
+        DeckProgress(deck: Deck(id: 4, name: 'D'), total: 3, due: 3),
+      ];
+      final tree = buildDeckTree(summaries);
+      expect(tree.map((n) => n.name), ['A', 'D']);
+      expect(tree[0].children.map((n) => n.name), ['B', 'C']);
+      expect(tree[0].summary, isNotNull);
+      expect(tree[1].children, isEmpty);
+    });
+  });
+
+  group('parent aggregate counts', () {
+    DeckProgress summary(int id, String name, int total, int due) {
+      return DeckProgress(
+        deck: Deck(id: id, name: name),
+        total: total,
+        due: due,
+      );
+    }
+
+    test('three levels aggregate recursively', () {
+      final tree = buildDeckTree([
+        summary(1, 'A', 10, 2),
+        summary(2, 'A::B', 20, 3),
+        summary(3, 'A::B::C', 30, 4),
+      ]);
+      final a = tree.single;
+      expect(a.aggregateDue, 9);
+      expect(a.aggregateTotal, 60);
+      expect(a.aggregateProgress, closeTo(51 / 60, 0.001));
+      final b = a.children.single;
+      expect(b.aggregateDue, 7);
+      expect(b.aggregateTotal, 50);
+    });
+
+    testWidgets('synthetic parent shows aggregate counts', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              summary(2, 'A::B', 20, 3),
+              summary(3, 'A::C', 30, 4),
+            ],
+          ),
+        ),
+      );
+      // No own deck for A, yet its collapsed row shows the sum.
+      expect(find.text('A'), findsOneWidget);
+      expect(find.text('待复习 7 · 共 50 张'), findsOneWidget);
+      expect(find.text('B'), findsNothing);
+    });
+
+    testWidgets('three-level parent row shows aggregate', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              summary(1, 'A', 10, 2),
+              summary(2, 'A::B', 20, 3),
+              summary(3, 'A::B::C', 30, 4),
+            ],
+          ),
+        ),
+      );
+      expect(find.text('待复习 9 · 共 60 张'), findsOneWidget);
+      await tester.tap(find.text('A'));
+      await tester.pumpAndSettle();
+      expect(find.text('待复习 7 · 共 50 张'), findsOneWidget);
+    });
+  });
+
+  group('DeckHome widget', () {
+    DeckProgress summary(int id, String name, int total, int due) {
+      return DeckProgress(
+        deck: Deck(id: id, name: name),
+        total: total,
+        due: due,
+      );
+    }
+
+    testWidgets('renders decks, due counts and create capsule',
+        (tester) async {
+      var created = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              summary(1, 'GRE', 100, 20),
+              summary(2, 'GRE::红宝书', 50, 5),
+            ],
+            onCreateDeck: () => created = true,
+          ),
+        ),
+      );
+      expect(find.text('GRE'), findsOneWidget);
+      // Parent row aggregates its subdecks: GRE 100/20 + 红宝书
+      // 50/5 => 待复习 25 · 共 150 张 (not the parent's own 20/100).
+      expect(find.text('待复习 25 · 共 150 张'), findsOneWidget);
+      // Task 12: parents collapse by default — expand first.
+      expect(find.text('红宝书'), findsNothing);
+      await tester.tap(find.text('GRE'));
+      await tester.pumpAndSettle();
+      expect(find.text('红宝书'), findsOneWidget);
+      expect(find.text('待复习 5 · 共 50 张'), findsOneWidget);
+      expect(find.text('新建牌组'), findsOneWidget);
+      await tester.tap(find.text('新建牌组'));
+      expect(created, isTrue);
+    });
+
+    testWidgets('empty state when no decks', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(home: DeckHome(decks: [])),
+      );
+      expect(find.text('暂无牌组，请先导入'), findsOneWidget);
+    });
+  });
+
+  group('Task R2: greeting + queue track', () {
+    DeckProgress summary(int id, String name, int total, int due,
+        [int newCount = 0]) {
+      return DeckProgress(
+        deck: Deck(id: id, name: name),
+        total: total,
+        due: due,
+        newCount: newCount,
+      );
+    }
+
+    // Greeting due = sum of deck dues.
+    Widget deckHomeWithDue(int due) {
+      return MaterialApp(
+        home: DeckHome(decks: [summary(1, 'GRE', due + 10, due)]),
+      );
+    }
+
+    // Queue params are decoupled from the decks (RUL-4): the
+    // greeting due count (15) stays distinct from the queue
+    // remaining (42), so find.text('42') is unique to the queue
+    // track. Tiles (15 / 3 / 1 / 15) never equal 26 or 42 either.
+    Widget deckHomeWithQueue({required int reviewed, required int total}) {
+      return MaterialApp(
+        home: DeckHome(
+          decks: [summary(1, 'GRE', 30, 15, 3)],
+          queueReviewed: reviewed,
+          queueTotal: total,
+        ),
+      );
+    }
+
+    testWidgets('greeting names today\'s due count', (tester) async {
+      await tester.pumpWidget(deckHomeWithDue(42));
+      expect(find.textContaining('42'), findsWidgets);
+      expect(find.text('早上好'), findsOneWidget);
+    });
+
+    testWidgets('queue track shows reviewed and remaining', (tester) async {
+      await tester.pumpWidget(deckHomeWithQueue(reviewed: 26, total: 68));
+      expect(find.text('26'), findsOneWidget);
+      expect(find.text('42'), findsOneWidget);
+    });
+  });
+
+  group('imported deck options (col conf mapping)', () {
+    test('deck conf links to its parsed deck config', () async {
+      final tmp =
+          await Directory.systemTemp.createTemp('memojourney-dconf-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final collectionPath = '${tmp.path}/collection.sqlite';
+      final src = sqlite3.sqlite3.open(collectionPath);
+      src.execute(
+        'CREATE TABLE col (models TEXT, decks TEXT, dconf TEXT, crt INTEGER)');
+      src.execute(
+        'CREATE TABLE notes (id INTEGER, guid TEXT, mid INTEGER, mod INTEGER, usn INTEGER, tags TEXT, flds TEXT)');
+      src.execute(
+        'CREATE TABLE cards (id INTEGER, nid INTEGER, did INTEGER, ord INTEGER, mod INTEGER, usn INTEGER, type INTEGER, queue INTEGER, due INTEGER, ivl INTEGER, factor INTEGER, reps INTEGER, lapses INTEGER)');
+      final models = jsonEncode({
+        '1': {
+          'id': 1,
+          'name': 'Basic',
+          'css': '',
+          'flds': [
+            {'name': 'Front'},
+            {'name': 'Back'},
+          ],
+          'tmpls': [
+            {'name': 'Card 1', 'qfmt': '{{Front}}', 'afmt': '{{Back}}'},
+          ],
+        },
+      });
+      final decks = jsonEncode({
+        '1': {'id': 1, 'name': 'Default', 'conf': 7},
+        '2': {'id': 2, 'name': 'Other'},
+      });
+      final dconf = jsonEncode({
+        '7': {
+          'id': 7,
+          'name': 'Default',
+          'new': {
+            'delays': [1, 10],
+            'ints': [1, 4, 7],
+          },
+          'lapse': {
+            'delays': [10, 20],
+          },
+        },
+      });
+      src.execute(
+        'INSERT INTO col (models, decks, dconf, crt) VALUES (?, ?, ?, ?)',
+        [models, decks, dconf, 1700000000],
+      );
+      src.close();
+
+      final collectionBytes = await File(collectionPath).readAsBytes();
+      final archive = Archive()
+        ..addFile(ArchiveFile(
+          'collection.anki2',
+          collectionBytes.length,
+          collectionBytes,
+        ))
+        ..addFile(ArchiveFile('media', 2, utf8.encode('{}')));
+      final packagePath = '${tmp.path}/dconf.apkg';
+      await File(packagePath)
+          .writeAsBytes(ZipEncoder().encode(archive));
+
+      final mediaDir = Directory('${tmp.path}/media');
+      await ApkgImporter(db: db, mediaDirectory: mediaDir)
+          .import(packagePath);
+
+      final deck = await DeckRepository(db).getById(1);
+      expect(deck, isNotNull);
+      expect(deck!.configId, 7);
+      final config = await DeckConfigRepository(db).getById(7);
+      expect(config, isNotNull);
+      expect(config!.name, 'Default');
+      expect(config.learningSteps,
+          [const Duration(minutes: 1), const Duration(minutes: 10)]);
+      expect(config.graduatingInterval, const Duration(days: 1));
+      expect(config.lapseRelearningSteps,
+          [const Duration(minutes: 10), const Duration(minutes: 20)]);
+      final other = await DeckRepository(db).getById(2);
+      expect(other, isNotNull);
+      expect(other!.configId, isNull);
+    });
+  });
+
+  group('Task 12: first launch, error card, Default filter, collapse', () {
+    // Mock path_provider the way the Task 11 tab test does: the
+    // loaders resolve getApplicationDocumentsDirectory to a fresh
+    // scratch dir; real directory creation + sqlite I/O run inside
+    // tester.runAsync (FakeAsync never completes them).
+    void mockDocsDir(String docsDir) {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+        if (call.method == 'getApplicationDocumentsDirectory') {
+          return docsDir;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+    }
+
+    Future<Directory> freshDocsDir(String tag) async {
+      // Sync filesystem ops only: this helper runs in FakeAsync
+      // zone, where awaited real I/O never completes. Fixed path
+      // per test (same approach as the Task 11 tab test).
+      final dir = Directory('/tmp/memo-t12-$tag');
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+      dir.createSync(recursive: true);
+      addTearDown(() {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      return dir;
+    }
+
+    Future<void> pumpUntil(
+      WidgetTester tester,
+      Finder finder, {
+      int maxRounds = 100,
+    }) async {
+      for (var i = 0; i < maxRounds; i++) {
+        await tester.pump();
+        if (finder.evaluate().isNotEmpty) return;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    DeckProgress summary(int id, String name, int total, [int due = 0]) {
+      return DeckProgress(
+        deck: Deck(id: id, name: name),
+        total: total,
+        due: due,
+      );
+    }
+
+    testWidgets('first launch with a fresh docs dir shows no error',
+        (tester) async {
+      final docsDir = await freshDocsDir('fresh');
+      mockDocsDir(docsDir.path);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          const MaterialApp(home: DeckHomeLoader()),
+        );
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+      });
+      expect(find.text('暂无牌组，请先导入'), findsOneWidget);
+      expect(find.textContaining('Exception'), findsNothing);
+      expect(find.textContaining('code 14'), findsNothing);
+    });
+
+    testWidgets('forced load failure shows a card error with retry',
+        (tester) async {
+      final docsDir = await freshDocsDir('err');
+      mockDocsDir(docsDir.path);
+      // Block the database path with a directory: sqlite open on
+      // it fails (root ignores chmod, so this is the blocker that
+      // works here).
+      final blocked =
+          Directory('${docsDir.path}/memojourney/collection.db');
+      blocked.createSync(recursive: true);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          const MaterialApp(home: DeckHomeLoader()),
+        );
+        await pumpUntil(tester, find.text('重试'));
+      });
+      expect(find.text('加载失败，请重试'), findsOneWidget);
+      expect(find.textContaining('Exception'), findsNothing);
+      expect(find.textContaining('code 14'), findsNothing);
+      // Retry really re-runs _load: unblock, tap retry, empty state.
+      blocked.deleteSync();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('重试'));
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+      });
+      expect(find.text('暂无牌组，请先导入'), findsOneWidget);
+    });
+
+    testWidgets('empty Default is hidden, Default with cards stays',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(decks: [
+            summary(1, 'Default', 0),
+            summary(2, 'GRE', 10),
+          ]),
+        ),
+      );
+      expect(find.text('Default'), findsNothing);
+      expect(find.text('GRE'), findsOneWidget);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(decks: [summary(1, 'Default', 3)]),
+        ),
+      );
+      expect(find.text('Default'), findsOneWidget);
+    });
+
+    testWidgets('parent decks collapse by default and expand on tap',
+        (tester) async {
+      Deck? opened;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              summary(1, 'Book 1', 0),
+              summary(2, 'Book 1::Unit 01', 20),
+            ],
+            onOpenDeck: (deck) => opened = deck,
+          ),
+        ),
+      );
+      expect(find.text('Book 1'), findsOneWidget);
+      expect(find.text('Unit 01'), findsNothing);
+      expect(find.byIcon(Icons.chevron_right), findsOneWidget);
+      expect(find.byType(AnimatedSize), findsWidgets);
+      // Fix wave M3: pin the plan's verbatim expand magnitudes.
+      for (final element in find.byType(AnimatedSize).evaluate()) {
+        final size = element.widget as AnimatedSize;
+        expect(size.duration, const Duration(milliseconds: 200));
+        expect(size.curve, Curves.easeOut);
+      }
+      // A parent with 0 own cards shows no review entry.
+      expect(find.text('复习'), findsNothing);
+      await tester.tap(find.text('Book 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unit 01'), findsOneWidget);
+      final rotation =
+          tester.widget<AnimatedRotation>(find.byType(AnimatedRotation));
+      expect(rotation.turns, 0.25);
+      // Fix wave M3: pin the plan's verbatim chevron magnitudes.
+      expect(rotation.duration, const Duration(milliseconds: 200));
+      expect(rotation.curve, Curves.easeOut);
+      // Leaf tap still opens review through the existing entry.
+      await tester.tap(find.text('Unit 01'));
+      expect(opened?.name, 'Book 1::Unit 01');
+      await tester.tap(find.text('Book 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unit 01'), findsNothing);
+    });
+
+    testWidgets('parent with own cards keeps a review entry',
+        (tester) async {
+      Deck? opened;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              summary(1, 'Book 1', 5),
+              summary(2, 'Book 1::Unit 01', 20),
+            ],
+            onOpenDeck: (deck) => opened = deck,
+          ),
+        ),
+      );
+      await tester.tap(find.text('复习'));
+      await tester.pumpAndSettle();
+      expect(opened?.name, 'Book 1');
+    });
+
+    testWidgets('refreshSignal reloads the home list after a store change',
+        (tester) async {
+      final docsDir = await freshDocsDir('home-refresh');
+      mockDocsDir(docsDir.path);
+      final signal = ValueNotifier<int>(0);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          MaterialApp(home: DeckHomeLoader(refreshSignal: signal)),
+        );
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 1, name: 'GRE'));
+        await CardRepository(db).insert(const Card(
+          id: 1, nid: 1, did: 1, ord: 0, due: 0, ivl: 0, type: 0, queue: 0,
+        ));
+        await db.close();
+        signal.value++;
+        await pumpUntil(tester, find.text('GRE'));
+      });
+      expect(find.text('GRE'), findsOneWidget);
+    });
+
+    testWidgets('review pop calls onReviewClosed exactly once',
+        (tester) async {
+      final docsDir = await freshDocsDir('home-closed');
+      mockDocsDir(docsDir.path);
+      var closed = 0;
+      await tester.runAsync(() async {
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 1, name: 'Test'));
+        await NoteTypeRepository(db).insert(NoteType(
+          id: 1000,
+          name: 'Basic',
+          fieldNames: const ['Front', 'Back'],
+          qfmt: '{{Front}}',
+          afmt: '{{Back}}',
+          css: '',
+        ));
+        final noteId = await NoteRepository(db).insert(
+          Note(mid: 1, flds: 'hello\x1f你好'),
+        );
+        await CardRepository(db).insert(Card(
+          id: 1, nid: noteId, did: 1, ord: 0, due: 0, ivl: 0, type: 0,
+          queue: 0,
+        ));
+        await db.close();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: DeckHomeLoader(
+              onReviewClosed: () => closed++,
+            ),
+          ),
+        );
+        await pumpUntil(tester, find.text('Test'));
+        await tester.tap(find.text('Test'));
+        await pumpUntil(tester, find.text('当前平台暂不支持卡片预览'));
+      });
+      expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
+      // The push future's async continuation needs real-async
+      // flushing: run the pop inside runAsync like the loader
+      // tests do for file I/O.
+      await tester.runAsync(() async {
+        await tester.tap(find.byType(BackButton));
+        await tester.pumpAndSettle();
+      });
+      expect(closed, 1);
+      expect(find.text('Test'), findsOneWidget);
+    });
+  });
+}

@@ -1,0 +1,1292 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart' hide Card;
+import 'package:path_provider/path_provider.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
+import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
+
+import '../../audio/audio_service.dart';
+import '../../data/anki_database.dart';
+import '../../data/models.dart';
+import '../../data/repositories.dart';
+import '../../features/settings/settings_page.dart';
+import '../../media/media_store.dart';
+import '../../render/bridge.dart';
+import '../../render/card_renderer.dart';
+import '../../render/harmonization.dart';
+import '../../scheduling/fsrs6.dart';
+import '../../theme/app_theme.dart';
+
+/// One queue entry: a card with the note and template it renders
+/// through. Resolved once when the session opens, so rendering
+/// never does repository lookups mid-review.
+class ReviewEntry {
+  const ReviewEntry({
+    required this.card,
+    required this.note,
+    required this.noteType,
+  });
+
+  final Card card;
+  final Note note;
+  final NoteType noteType;
+
+  ReviewEntry copyWith({Card? card, Note? note, NoteType? noteType}) {
+    return ReviewEntry(
+      card: card ?? this.card,
+      note: note ?? this.note,
+      noteType: noteType ?? this.noteType,
+    );
+  }
+}
+
+/// One persisted grading event, exposed for Task 9's statistics.
+/// The durable record is the revlog row written by [grade]; this
+/// in-memory list is the session's view of it.
+class GradeRecord {
+  const GradeRecord({required this.cardId, required this.rating});
+
+  final int? cardId;
+  final Rating rating;
+}
+
+/// Formats a preview interval the way the grading bar shows it:
+/// whole days as "N 天", sub-day steps as "N 分钟".
+String formatPreview(Duration duration) {
+  if (duration.inDays >= 1) return '${duration.inDays} 天';
+  if (duration.inMinutes >= 1) return '${duration.inMinutes} 分钟';
+  return '不到 1 分钟';
+}
+
+/// A review session: the queue, the scheduling decisions, and the
+/// media/server wiring behind one [ReviewPage].
+///
+/// Template-led rendering (design decision): cards render ONLY
+/// through Task 6's [CardRenderer] plus [Harmonization]. The page
+/// adds no playback keys, no comparison card, and no native input
+/// field — the template's own `[sound:]` buttons and `{{type:}}`
+/// input are the controls. The brief's Step 3 reveal sequence
+/// (word + phonetic → filled bold example → image → word +
+/// phonetic + meaning → three playback keys → detailed meaning)
+/// is template content for the reference decks, not app chrome,
+/// so it is rendered by the template, not implemented here.
+///
+/// Audio seam (ruling R12, wired by Task 8): audio requests go
+/// through Task 6's [Bridge] `playAudio` channel, and the session
+/// owns the [AudioService] wired into [Bridge.onPlayAudio] — a
+/// template `[sound:]` button actually plays instead of acking
+/// `ok` into the void. The service reads the app's live
+/// [AudioSettingsStore] when one is attached (see [open]).
+///
+/// Side-based autoplay (ruling R14, Task 8 fix round 1): the
+/// brief never defines a field→track mapping, so no heuristic
+/// guesses which note fields carry word/meaning/example audio.
+/// Instead the autoplay switches drive the template's own sounds
+/// by side: the word switch plays the question-side `[sound:]`
+/// files on show, the example switch plays the answer-side files
+/// (excluding sounds already on the question side, which the
+/// answer side includes via `{{FrontSide}}`) on reveal, both
+/// gated by mute. The three-track service API stays as the
+/// tested service layer; per-deck field→track binding is a
+/// future deck-audio configuration, not invented here.
+///
+/// Again/relearning contract (Task 5 review): [Fsrs6.next]
+/// returns pure FSRS intervals clamped to >= 1 day, while the
+/// reference implementation's Again due is a relearning step.
+/// Therefore:
+/// - Again previews show the deck's first lapse relearning step,
+///   NEVER `nextInterval`.
+/// - Grading Again on a review card lapses it: FSRS state from
+///   `Fsrs6.next(again)` is stored, the card becomes type 3
+///   (relearning) with `due` = now + first lapse step (epoch
+///   seconds, Anki-style learning due), and the card is NOT
+///   re-queued in this session — it returns in a later session
+///   once its step has elapsed.
+/// - A type 3 card presented later graduates on Good/Easy/Hard
+///   via `Fsrs6.next(rating)` (type back to 2, interval stored);
+///   Again on a type 3 card restarts the lapse (type stays 3).
+/// - New cards (type 0) preview via learning steps (Again =
+///   first step, Hard = second step or graduating interval,
+///   Good/Easy = graduating interval). Grading Again/Hard keeps
+///   the card new with FSRS state recorded; Good/Easy graduate
+///   with the graduating interval and FSRS state recorded.
+///
+/// Due-date anchor (Anki-compatible): review-card `due` is a day
+/// number relative to the collection's creation timestamp
+/// (`col.crt`, captured at import time into the store's meta
+/// table as a per-deck `crt_<deckId>` key, with the global `crt`
+/// key as fallback for legacy stores — a second import must never
+/// re-anchor an earlier deck's dues). After grading, a review
+/// days-since-collection-creation + interval — the only anchor
+/// desktop Anki understands, so scheduling progress does not
+/// fight across sides (FSRS no-harm). A store without import
+/// meta (built directly, never imported) behaves as a fresh
+/// collection: its creation is treated as now. Relearning cards
+/// keep epoch-second dues, Anki-style. The session queue holds
+/// due cards only: new cards, review cards due by today (Anki
+/// anchor), and learning/relearning cards whose step has
+/// elapsed. Single-pass sessions are a deliberate phase-1
+/// simplification: lapsed cards are NOT re-queued in-session;
+/// with due filtering they correctly return in a later session
+/// once their step has elapsed.
+class ReviewSession extends ChangeNotifier {
+  ReviewSession({
+    required this.db,
+    required this.deck,
+    required List<ReviewEntry> entries,
+    required this.mediaStore,
+    LocalMediaServer? mediaServer,
+    DeckConfig? config,
+    Map<int, List<Revlog>>? revlogsByCard,
+    this.collectionCrt,
+    AudioService? audioService,
+  })  : _entries = List.of(entries),
+        _mediaServer = mediaServer ?? LocalMediaServer(mediaStore),
+        _config = config ?? const DeckConfig(),
+        _revlogsByCard = revlogsByCard ?? {} {
+    this.audioService =
+        audioService ?? AudioService(store: mediaStore);
+    bridge = Bridge(
+      onPlayAudio: (src) => this.audioService.playFile(src),
+      onSubmitAnswer: (value) {
+        _typedAnswer = value;
+        _revealed = true;
+        notifyListeners();
+      },
+    );
+  }
+
+  /// Opens a session for one deck from on-disk paths (ruling R11):
+  /// guarantees the database parent directory exists, opens the
+  /// file-backed store, loads the deck's cards/notes/templates,
+  /// and starts the media server before the first card loads.
+  static Future<ReviewSession> open({
+    required String dbPath,
+    required Directory mediaDirectory,
+    required int deckId,
+    AudioSettingsStore? settingsStore,
+  }) async {
+    await Directory(File(dbPath).parent.path).create(recursive: true);
+    final db = AnkiDatabase.openFile(dbPath);
+    try {
+      return await _fromDb(
+        db: db,
+        mediaDirectory: mediaDirectory,
+        deckId: deckId,
+        settingsStore: settingsStore,
+      );
+    } catch (e) {
+      await db.close();
+      rethrow;
+    }
+  }
+
+  /// Opens a session for the first deck in the store, or null when
+  /// the store holds no decks (the loader shows its empty state).
+  static Future<ReviewSession?> openFirstDeck({
+    required String dbPath,
+    required Directory mediaDirectory,
+    AudioSettingsStore? settingsStore,
+  }) async {
+    await Directory(File(dbPath).parent.path).create(recursive: true);
+    final db = AnkiDatabase.openFile(dbPath);
+    final decks = await DeckRepository(db).getAll();
+    final deckId = decks.isEmpty ? null : decks.first.id;
+    if (deckId == null) {
+      await db.close();
+      return null;
+    }
+    try {
+      return await _fromDb(
+        db: db,
+        mediaDirectory: mediaDirectory,
+        deckId: deckId,
+        settingsStore: settingsStore,
+      );
+    } catch (e) {
+      await db.close();
+      rethrow;
+    }
+  }
+
+  static Future<ReviewSession> _fromDb({
+    required AnkiDatabase db,
+    required Directory mediaDirectory,
+    required int deckId,
+    AudioSettingsStore? settingsStore,
+  }) async {
+    await mediaDirectory.create(recursive: true);
+    final deck = await DeckRepository(db).getById(deckId);
+    if (deck == null) {
+      throw StateError('Deck $deckId not found.');
+    }
+    DeckConfig? config;
+    if (deck.configId != null) {
+      config = await DeckConfigRepository(db).getById(deck.configId!);
+    }
+    final cards = await CardRepository(db).getByDeck(deckId);
+    final notes = {
+      for (final note in await NoteRepository(db).getAll())
+        if (note.id != null) note.id!: note,
+    };
+    final noteTypes = {
+      for (final type in await NoteTypeRepository(db).getAll())
+        if (type.id != null) type.id!: type,
+    };
+    // Due filtering (fix round 1): the queue holds due cards
+    // only. The anchor is THE DECK'S OWN collection creation
+    // (final-review fix): per-deck `crt_<deckId>` meta, falling
+    // back to the global `crt` for legacy stores. A store without
+    // either behaves as a fresh collection (see [collectionCrt]).
+    final globalCrt = await db.meta('crt');
+    final crt = (deck.id != null
+            ? await db.meta('crt_${deck.id}')
+            : null) ??
+        globalCrt;
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final todayAnkiDay = crt == null ? 0 : _ankiDay(crt, nowSeconds);
+    // Batched revlog load (final-review fix): one query grouped
+    // by card, not one query per card at session open.
+    final revlogsByCard = <int, List<Revlog>>{};
+    for (final log in await RevlogRepository(db).getAll()) {
+      (revlogsByCard[log.cid] ??= []).add(log);
+    }
+    final entries = <ReviewEntry>[];
+    var skipped = 0;
+    for (final card in cards) {
+      if (!isCardDue(card, todayAnkiDay, nowSeconds)) continue;
+      final note = notes[card.nid];
+      // Multi-template convention (Task 3): template id =
+      // model id * 1000 + template index.
+      final noteType = noteTypes[(note?.mid ?? 0) * 1000 + card.ord];
+      if (note == null || noteType == null) {
+        skipped++;
+        continue;
+      }
+      entries.add(ReviewEntry(card: card, note: note, noteType: noteType));
+    }
+    final mediaStore = MediaStore(directory: mediaDirectory);
+    final session = ReviewSession(
+      db: db,
+      deck: deck,
+      entries: entries,
+      mediaStore: mediaStore,
+      config: config,
+      revlogsByCard: revlogsByCard,
+      collectionCrt: crt,
+      audioService: AudioService(
+        store: mediaStore,
+        settingsStore: settingsStore,
+      ),
+    );
+    session._skippedCount = skipped;
+    await session.start();
+    return session;
+  }
+
+  final AnkiDatabase db;
+  final Deck deck;
+  final MediaStore mediaStore;
+  final LocalMediaServer _mediaServer;
+  final DeckConfig _config;
+  final Map<int, List<Revlog>> _revlogsByCard;
+
+  /// Collection creation timestamp (epoch seconds, Anki `col.crt`)
+  /// captured at import time — THE DECK'S OWN collection, via the
+  /// per-deck `crt_<deckId>` meta key (global `crt` fallback for
+  /// legacy stores). Null means the store was never imported: it
+  /// is treated as a fresh collection (creation = now).
+  /// Review-card due day numbers are counted from here.
+  final int? collectionCrt;
+
+  /// Anki day number for [now]: whole days since collection
+  /// creation, clamped at 0 for clock skew (crt in the future).
+  int ankiDayNow(DateTime now) {
+    final crt = collectionCrt ?? now.millisecondsSinceEpoch ~/ 1000;
+    return _ankiDay(crt, now.millisecondsSinceEpoch ~/ 1000);
+  }
+
+  static int _ankiDay(int crt, int nowSeconds) {
+    final day = (nowSeconds - crt) ~/ 86400;
+    return day < 0 ? 0 : day;
+  }
+
+  /// Audio service behind the bridge's `playAudio` channel.
+  /// Defaults to a service over this session's media store.
+  late final AudioService audioService;
+
+  late final Bridge bridge;
+
+  final List<ReviewEntry> _entries;
+  int _index = 0;
+  bool _revealed = false;
+  String? _typedAnswer;
+  final List<GradeRecord> _grades = [];
+  int _skippedCount = 0;
+  bool _grading = false;
+
+  /// Queue entries (in review order). Exposed for tests and Task 9.
+  List<ReviewEntry> get entries => List.unmodifiable(_entries);
+
+  /// Cards skipped at open time (missing note or template).
+  int get skippedCount => _skippedCount;
+
+  DeckConfig get config => _config;
+
+  ReviewEntry? get current => isComplete ? null : _entries[_index];
+
+  bool get isComplete => _index >= _entries.length;
+
+  bool get revealed => _revealed;
+
+  String? get typedAnswer => _typedAnswer;
+
+  List<GradeRecord> get grades => List.unmodifiable(_grades);
+
+  int get reviewedCount => _grades.length;
+
+  /// Whether a grade is in flight. The grading bar disables its
+  /// buttons while this is true, and [grade] itself ignores
+  /// re-entrant calls — so a double-tap can never grade one card
+  /// twice and skip the next card.
+  bool get isGrading => _grading;
+
+  /// Whether the current card's template carries a `{{type:}}`
+  /// field (input card) or is a plain flip card.
+  bool get isInputCard {
+    final entry = current;
+    if (entry == null) return false;
+    return entry.noteType.qfmt.contains('{{type:');
+  }
+
+  /// Loopback server base URI when the server is running, else
+  /// null (the renderer then falls back to the media store).
+  Uri? get mediaBaseUri =>
+      _mediaServer.isRunning ? _mediaServer.baseUri : null;
+
+  bool get isServerRunning => _mediaServer.isRunning;
+
+  /// Starts the media server (idempotent). Called by [open];
+  /// direct-constructed sessions start explicitly. Safe to call
+  /// twice.
+  Future<void> start() async {
+    await _mediaServer.start();
+    notifyListeners();
+  }
+
+  /// Stops the media server (idempotent). Called when the review
+  /// session ends; does not close the database.
+  Future<void> stopServer() async {
+    await _mediaServer.stop();
+    notifyListeners();
+  }
+
+  /// Ends the session: stops the server, disposes the audio
+  /// backend, and closes the database.
+  Future<void> close() async {
+    await _mediaServer.stop();
+    await audioService.dispose();
+    await db.close();
+  }
+
+  /// Renders the current card's question side (harmonized).
+  String renderQuestion() {
+    final entry = current;
+    if (entry == null) return '';
+    return _render(entry, showAnswer: false, typedAnswer: null);
+  }
+
+  /// Renders the current card's answer side (harmonized), with the
+  /// typed answer wired in for the template's own comparison.
+  String renderAnswer() {
+    final entry = current;
+    if (entry == null) return '';
+    return _render(entry, showAnswer: true, typedAnswer: _typedAnswer);
+  }
+
+  String _render(
+    ReviewEntry entry, {
+    required bool showAnswer,
+    required String? typedAnswer,
+  }) {
+    final renderer = CardRenderer(
+      entry.card,
+      note: entry.note,
+      noteType: entry.noteType,
+      mediaStore: mediaStore,
+      mediaBaseUri: mediaBaseUri,
+      typedAnswer: typedAnswer,
+    );
+    return Harmonization.applyTokens(renderer.load(showAnswer: showAnswer));
+  }
+
+  /// Elapsed days since the card's last review, from its newest
+  /// revlog timestamp (revlog ids are millisecond timestamps).
+  /// Null means "reviewed when due": [Fsrs6.next] then uses the
+  /// card's interval.
+  double? elapsedDaysFor(Card card) {
+    final id = card.id;
+    if (id == null) return null;
+    final logs = _revlogsByCard[id];
+    if (logs == null || logs.isEmpty) return null;
+    var latest = logs.first.id ?? 0;
+    for (final log in logs) {
+      if ((log.id ?? 0) > latest) latest = log.id ?? 0;
+    }
+    if (latest <= 0) return null;
+    final elapsed =
+        (DateTime.now().millisecondsSinceEpoch - latest) / 86400000.0;
+    return elapsed < 0 ? 0 : elapsed;
+  }
+
+  /// Interval previews for the grading bar, keyed by rating.
+  /// Again shows the first lapse relearning step, never the FSRS
+  /// interval; new cards preview via learning steps (see the class
+  /// doc). No fuzzing: previews are exact.
+  Map<Rating, String> get previews {
+    final entry = current;
+    if (entry == null) return {};
+    final card = entry.card;
+    if (card.type == 0) {
+      final steps = _config.learningSteps;
+      return {
+        Rating.again: formatPreview(
+          steps.isEmpty ? _config.graduatingInterval : steps.first,
+        ),
+        Rating.hard: formatPreview(
+          steps.length > 1 ? steps[1] : _config.graduatingInterval,
+        ),
+        Rating.good: formatPreview(_config.graduatingInterval),
+        Rating.easy: formatPreview(_config.graduatingInterval),
+      };
+    }
+    final elapsed = elapsedDaysFor(card);
+    return {
+      Rating.again: formatPreview(
+        _config.lapseRelearningSteps.isEmpty
+            ? const Duration(minutes: 10)
+            : _config.lapseRelearningSteps.first,
+      ),
+      for (final rating in [Rating.hard, Rating.good, Rating.easy])
+        rating: formatPreview(
+          Fsrs6.next(card, rating, elapsedDays: elapsed).nextInterval,
+        ),
+    };
+  }
+
+  /// Template sounds rendered on the current card's question
+  /// side, in template order. Files whose media is missing render
+  /// as greyed `data-missing` buttons and are skipped: autoplaying
+  /// them would only inflate the miss counts.
+  List<String> questionSounds() {
+    if (current == null) return [];
+    return _soundNames(renderQuestion());
+  }
+
+  /// Template sounds rendered on the current card's answer side
+  /// that were not already on the question side (the answer side
+  /// includes `{{FrontSide}}`, so question sounds would otherwise
+  /// replay on reveal). Missing files are skipped, as above.
+  List<String> answerSounds() {
+    if (current == null) return [];
+    final question = questionSounds().toSet();
+    return _soundNames(renderAnswer())
+        .where((name) => !question.contains(name))
+        .toList();
+  }
+
+  static final _soundButtonPattern =
+      RegExp(r'<button[^>]*data-sound="([^"]+)"[^>]*>');
+
+  static List<String> _soundNames(String html) {
+    final names = <String>[];
+    for (final match in _soundButtonPattern.allMatches(html)) {
+      if (match.group(0)!.contains('data-missing')) continue;
+      names.add(match.group(1)!);
+    }
+    return names;
+  }
+
+  /// Plays the current card's question-side sounds in template
+  /// order, when the word autoplay switch allows it (gated by
+  /// mute via [AudioSettings.shouldAutoplay]). Never throws: a
+  /// missing file is a no-op ([AudioService.playFile]) and a
+  /// backend failure must not break the review session.
+  Future<void> autoplayQuestion() async {
+    if (!audioService.settings.shouldAutoplay(Track.word)) return;
+    for (final name in questionSounds()) {
+      try {
+        await audioService.playFile(name);
+      } catch (_) {
+        // A backend failure never breaks review.
+      }
+    }
+  }
+
+  /// Plays the current card's answer-side sounds in template
+  /// order, when the example autoplay switch allows it (gated by
+  /// mute). Never throws, as above.
+  Future<void> autoplayAnswer() async {
+    if (!audioService.settings.shouldAutoplay(Track.example)) return;
+    for (final name in answerSounds()) {
+      try {
+        await audioService.playFile(name);
+      } catch (_) {
+        // A backend failure never breaks review.
+      }
+    }
+  }
+
+  /// Reveals the answer side, optionally with a typed answer
+  /// (from the bridge's `submitAnswer` channel).
+  void reveal({String? typedAnswer}) {
+    if (isComplete) return;
+    _typedAnswer = typedAnswer ?? _typedAnswer;
+    _revealed = true;
+    notifyListeners();
+    unawaited(autoplayAnswer());
+  }
+
+  /// Records a bridge-submitted answer: reveals with it.
+  void submitAnswer(String value) {
+    _typedAnswer = value;
+    _revealed = true;
+    notifyListeners();
+    unawaited(autoplayAnswer());
+  }
+
+  /// Grades the current card, persists the card + revlog, and
+  /// advances. See the class doc for the Again/relearning and
+  /// new-card rules. Re-entrant calls (a double-tap) are ignored
+  /// while a grade is in flight; the flag resets in `finally` so
+  /// a failed grade never wedges the session.
+  Future<void> grade(Rating rating) async {
+    final entry = current;
+    if (entry == null || _grading) return;
+    _grading = true;
+    notifyListeners();
+    try {
+      await _grade(entry, rating);
+    } finally {
+      _grading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _grade(ReviewEntry entry, Rating rating) async {
+    final card = entry.card;
+    final oldIvl = card.ivl;
+    final result =
+        Fsrs6.next(card, rating, elapsedDays: elapsedDaysFor(card));
+    final now = DateTime.now();
+    final todayAnkiDay = ankiDayNow(now);
+    final epochSeconds = now.millisecondsSinceEpoch ~/ 1000;
+    late final Card updated;
+    late final int revlogType;
+    if (card.type == 0) {
+      // New card: Again/Hard stay new with FSRS state recorded;
+      // Good/Easy graduate with the graduating interval.
+      // Queue tracks type: new → 0, review → 2, relearning → 1.
+      if (rating == Rating.again || rating == Rating.hard) {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          queue: 0,
+        );
+      } else {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          type: 2,
+          queue: 2,
+          ivl: _config.graduatingInterval.inDays,
+          due: todayAnkiDay + _config.graduatingInterval.inDays,
+        );
+      }
+      revlogType = 0;
+    } else if (card.type == 3) {
+      // Relearning card: Again restarts the lapse; anything else
+      // graduates via the FSRS result.
+      if (rating == Rating.again) {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          queue: 1,
+          due: epochSeconds +
+              (_config.lapseRelearningSteps.isEmpty
+                  ? 600
+                  : _config.lapseRelearningSteps.first.inSeconds),
+        );
+      } else {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          type: 2,
+          queue: 2,
+          ivl: result.nextInterval.inDays,
+          due: todayAnkiDay + result.nextInterval.inDays,
+        );
+      }
+      revlogType = 2;
+    } else {
+      // Review card: Again lapses into relearning (FSRS state
+      // stored, due = now + first lapse step); anything else
+      // stores the FSRS result directly.
+      if (rating == Rating.again) {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          type: 3,
+          queue: 1,
+          due: epochSeconds +
+              (_config.lapseRelearningSteps.isEmpty
+                  ? 600
+                  : _config.lapseRelearningSteps.first.inSeconds),
+        );
+      } else {
+        updated = card.copyWith(
+          stability: result.stability,
+          difficulty: result.difficulty,
+          type: 2,
+          queue: 2,
+          ivl: result.nextInterval.inDays,
+          due: todayAnkiDay + result.nextInterval.inDays,
+        );
+      }
+      revlogType = 1;
+    }
+    if (card.id != null) {
+      // One transaction: a kill between the card update and the
+      // revlog insert must never leave a graded card with no
+      // revlog (or vice versa).
+      await db.transaction(() async {
+        await CardRepository(db).update(updated);
+        await RevlogRepository(db).insert(
+          Revlog(
+            id: now.millisecondsSinceEpoch,
+            cid: card.id!,
+            ease: rating.value,
+            ivl: updated.ivl,
+            lastIvl: oldIvl,
+            type: revlogType,
+          ),
+        );
+      });
+    }
+    _entries[_index] = entry.copyWith(card: updated);
+    _grades.add(GradeRecord(cardId: card.id, rating: rating));
+    _index++;
+    _revealed = false;
+    _typedAnswer = null;
+    notifyListeners();
+    // The next card is now showing: autoplay its question-side
+    // sounds (a completed session has no next card).
+    if (!isComplete) unawaited(autoplayQuestion());
+  }
+}
+
+/// The review page widget: WebView card area (via an injectable
+/// page host) plus native grading chrome.
+///
+/// [pageHost] is the render seam that makes this widget testable
+/// without a live WebView: it receives the current page HTML and
+/// the session bridge and returns the card-area widget. Production
+/// passes null and gets the webview_flutter host ([_WebViewHost]),
+/// which registers the `MemoBridgeChannel` JavaScript channel and
+/// maps [Bridge.iosConfig]/[Bridge.androidConfig] to controller
+/// settings. iOS file access is NOT mapped from the `allowFileAccess`
+/// flag (WKWebView gates file access through read-access URLs);
+/// the loopback server base URL is the loading mechanism on both
+/// platforms, with explicit file access only on Android.
+class ReviewPage extends StatefulWidget {
+  const ReviewPage({
+    super.key,
+    required this.session,
+    this.pageHost,
+    this.onAudioSettingsTap,
+    this.showAppBar = true,
+    this.hostVisible,
+  });
+
+  final ReviewSession session;
+
+  /// Card-area builder for tests. Null means the real WebView host.
+  final Widget Function(BuildContext context, String html, Bridge bridge)?
+      pageHost;
+
+  /// Audio-settings entry point. Null shows a note pointing at
+  /// 我的→设置 (the loader passes navigation there in-app).
+  final VoidCallback? onAudioSettingsTap;
+
+  /// Whether this page renders its own AppBar. False when embedded
+  /// as an AppShell tab (the shell already renders the
+  /// tab bar); true (default) for pushed routes, where back
+  /// navigation needs this page's own bar.
+  final bool showAppBar;
+
+  /// Visibility signal for the card-area host (Task 16): when
+  /// false, the card area renders a layout-preserving placeholder
+  /// and no WebViewHost is built, so a native overlay-window
+  /// WebView cannot linger over other tabs or pushed routes.
+  /// Null means always visible. Honored only on Linux/Windows,
+  /// where overlay-window WebView implementations are used;
+  /// texture platforms (Android/iOS/macOS) keep the host mounted
+  /// (current behavior, including unsubmitted in-WebView input).
+  final ValueNotifier<bool>? hostVisible;
+
+  @override
+  State<ReviewPage> createState() => _ReviewPageState();
+}
+
+class _ReviewPageState extends State<ReviewPage> {
+  @override
+  void initState() {
+    super.initState();
+    widget.hostVisible?.addListener(_onHostVisibleChanged);
+    // The widget does NOT manage server lifecycle: the session
+    // owner starts the server (open() does) and stops it on
+    // session end (close()). Auto-starting here left an in-flight
+    // server close at widget-test teardown, and auto-stopping
+    // would stop a server the widget does not own. Without a
+    // running server the renderer falls back to store-resolved
+    // URLs, so the page still renders.
+    widget.session.addListener(_onSessionChanged);
+    // First card showing: autoplay its question-side sounds
+    // (ruling R14). Sessions whose fixtures carry no sounds, or
+    // whose word switch is off, no-op here.
+    unawaited(widget.session.autoplayQuestion());
+  }
+
+  @override
+  void didUpdateWidget(ReviewPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hostVisible != widget.hostVisible) {
+      oldWidget.hostVisible?.removeListener(_onHostVisibleChanged);
+      widget.hostVisible?.addListener(_onHostVisibleChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.hostVisible?.removeListener(_onHostVisibleChanged);
+    widget.session.removeListener(_onSessionChanged);
+    super.dispose();
+  }
+
+  void _onHostVisibleChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onSessionChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = widget.session;
+    return Scaffold(
+      appBar: widget.showAppBar
+          // Top-bar exception (2026-11-03): raised above the
+          // WebView card below; other native chrome stays flat.
+          ? AppBar(
+              title: Text(session.deck.name),
+              elevation: 4.0,
+              actions: [
+                IconButton(
+                  tooltip: '音频设置',
+                  icon: const Icon(Icons.volume_up),
+                  onPressed: widget.onAudioSettingsTap ??
+                      () {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('音频设置在「我的」页中'),
+                          ),
+                        );
+                      },
+                ),
+              ],
+            )
+          : null,
+      body: session.isComplete
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('复习完成'),
+                  Text('已复习 ${session.reviewedCount} 张'),
+                ],
+              ),
+            )
+          : Column(
+              children: [
+                Expanded(
+                  child: _animatedCardArea(context, session),
+                ),
+                if (session.revealed)
+                  _GradingBar(
+                    // One bar state per card: when the session
+                    // advances, the key changes and the selection
+                    // resets instead of leaking the previous
+                    // card's grade into the next card's bar.
+                    key: ValueKey(session.current?.card.id),
+                    session: session,
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: () => session.reveal(),
+                        child: const Text('显示答案'),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+    );
+  }
+
+  Widget _cardArea(BuildContext context, ReviewSession session) {
+    // Overlay-window WebView implementations (Task 16: webkit2gtk
+    // on Linux/Windows) render a native window Flutter cannot hide
+    // or clip. When the visibility signal says hidden, build no
+    // host at all — the empty Expanded child keeps the layout
+    // (grading bar / button below) from jumping. Remounting on
+    // show rebuilds the host from session state; only unsubmitted
+    // in-WebView input is lost. Other platforms ignore the signal
+    // (see the hostVisible doc) and keep the host mounted.
+    if ((Platform.isLinux || Platform.isWindows) &&
+        widget.hostVisible?.value == false) {
+      return const SizedBox();
+    }
+    final html =
+        session.revealed ? session.renderAnswer() : session.renderQuestion();
+    final host = widget.pageHost;
+    if (host != null) return host(context, html, session.bridge);
+    return _WebViewHost(
+      html: html,
+      bridge: session.bridge,
+      baseUri: session.mediaBaseUri,
+    );
+  }
+
+  Widget _animatedCardArea(BuildContext context, ReviewSession session) {
+    // Card switch slide (Task R8): the card area lives in an
+    // AnimatedSwitcher keyed by card id, so grading to a new card
+    // slides the old card out left and the new card in from the
+    // right (~300ms, easeOut). Two instant-swap cases, both
+    // deliberate (RUL-8: AnimatedSwitcher does NOT honor
+    // disableAnimations on its own):
+    // - reduce motion (MediaQuery.disableAnimations): zero duration.
+    // - overlay platforms (Linux/Windows) with the real WebView
+    //   host: a native overlay window cannot follow a Flutter
+    //   transform, so the card swaps instantly. The pageHost check
+    //   keeps the slide testable: widget tests run on Linux but
+    //   use a Flutter test host, which is not an overlay window.
+    // The transition never advances the session: the in-flight
+    // guard stays the only double-grade protection.
+    final instant = MediaQuery.of(context).disableAnimations ||
+        ((Platform.isLinux || Platform.isWindows) &&
+            widget.pageHost == null);
+    final currentId = session.current?.card.id;
+    return AnimatedSwitcher(
+      duration:
+          instant ? Duration.zero : const Duration(milliseconds: 300),
+      switchInCurve: Curves.easeOut,
+      switchOutCurve: Curves.easeOut,
+      transitionBuilder: (child, animation) {
+        // Outgoing entries run their animation in reverse (1 -> 0):
+        // the outgoing tween therefore starts at center (value 1)
+        // and ends left (value 0); the incoming tween starts right
+        // (value 0) and ends at center (value 1).
+        final outgoing = child.key != ValueKey(currentId);
+        final tween = outgoing
+            ? Tween<Offset>(begin: const Offset(-1, 0), end: Offset.zero)
+            : Tween<Offset>(begin: const Offset(1, 0), end: Offset.zero);
+        return SlideTransition(
+          position: tween.animate(animation),
+          child: child,
+        );
+      },
+      child: KeyedSubtree(
+        key: ValueKey(currentId),
+        child: _cardArea(context, session),
+      ),
+    );
+  }
+}
+
+/// Grading bar (Task R3): one segmented row, four equal segments.
+/// The segment values are the display labels: `find.byType`
+/// matches on runtimeType equality, so the R3 test's raw
+/// `SegmentedButton` finder only matches a `SegmentedButton<dynamic>`
+/// widget — typing the segments as Rating would make the bar
+/// invisible to that finder. Selection is local state, reset by
+/// the card key at the call site; tapping a segment selects it and
+/// grades (the session guard plus the disabled-while-grading bar
+/// are the double-grade protection, unchanged from the old row of
+/// buttons). Interval previews stay under each label — the
+/// phase-1 deck-options subset exists for grading previews.
+class _GradingBar extends StatefulWidget {
+  const _GradingBar({super.key, required this.session});
+
+  final ReviewSession session;
+
+  @override
+  State<_GradingBar> createState() => _GradingBarState();
+}
+
+class _GradingBarState extends State<_GradingBar> {
+  static const _labels = {
+    Rating.again: '重来',
+    Rating.hard: '困难',
+    Rating.good: '良好',
+    Rating.easy: '容易',
+  };
+
+  Set<dynamic> _selected = {};
+
+  void _onSelectionChanged(Set<dynamic> selection) {
+    if (selection.isEmpty) return;
+    setState(() => _selected = selection);
+    final label = selection.single as String;
+    final rating =
+        _labels.entries.singleWhere((e) => e.value == label).key;
+    unawaited(widget.session.grade(rating));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final previews = widget.session.previews;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<dynamic>(
+            segments: [
+              for (final rating in Rating.values)
+                ButtonSegment<dynamic>(
+                  value: _labels[rating]!,
+                  label: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_labels[rating]!),
+                      Text(
+                        previews[rating] ?? '',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            selected: _selected,
+            // No grade chosen yet: the bar starts with nothing
+            // selected. (SegmentedButton asserts a non-empty
+            // selection unless this is true.)
+            emptySelectionAllowed: true,
+            // Disabled while a grade is in flight: the session
+            // guard is the real protection, this keeps the second
+            // tap from even starting.
+            onSelectionChanged:
+                widget.session.isGrading ? null : _onSelectionChanged,
+            showSelectedIcon: false,
+            style: SegmentedButton.styleFrom(
+              foregroundColor: AppTheme.ink,
+              selectedForegroundColor: AppTheme.ground,
+              selectedBackgroundColor: AppTheme.ink,
+              side: const BorderSide(color: AppTheme.border),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Production card-area host: a webview_flutter WebView that loads
+/// the rendered page with the loopback server as base URL.
+class _WebViewHost extends StatefulWidget {
+  const _WebViewHost({
+    required this.html,
+    required this.bridge,
+    required this.baseUri,
+  });
+
+  final String html;
+  final Bridge bridge;
+  final Uri? baseUri;
+
+  @override
+  State<_WebViewHost> createState() => _WebViewHostState();
+}
+
+class _WebViewHostState extends State<_WebViewHost> {
+  // Null when no WebView platform implementation exists (e.g.
+  // Linux desktop builds): creation below catches that failure
+  // and build() renders the friendly fallback card instead of
+  // letting the platform assertion red-screen the review page.
+  WebViewController? _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    // Platform-branch autoplay configuration (brief Step 3; NOT a
+    // 1:1 flag mapping — see the class doc):
+    // - iOS: creation params with an empty
+    //   mediaTypesRequiringUserAction set (WKWebView then requires
+    //   no user action for any media) plus inline playback.
+    // - Android: default creation params plus the explicit
+    //   setMediaPlaybackRequiresUserGesture(false) call, which
+    //   exists only on AndroidWebViewController.
+    try {
+      final params = Platform.isIOS
+          ? WebKitWebViewControllerCreationParams(
+              allowsInlineMediaPlayback: true,
+              mediaTypesRequiringUserAction: const {},
+            )
+          : const PlatformWebViewControllerCreationParams();
+      final controller =
+          WebViewController.fromPlatformCreationParams(params)
+            ..setJavaScriptMode(JavaScriptMode.unrestricted)
+            ..addJavaScriptChannel(
+              'MemoBridgeChannel',
+              onMessageReceived: (message) async {
+                try {
+                  final decoded = jsonDecode(message.message);
+                  if (decoded is Map<String, Object?>) {
+                    await widget.bridge.request(decoded);
+                  }
+                } catch (_) {
+                  // Malformed page messages never break the session.
+                }
+              },
+            );
+      final platform = controller.platform;
+      if (platform is AndroidWebViewController) {
+        unawaited(platform.setMediaPlaybackRequiresUserGesture(false));
+      }
+      _controller = controller;
+      _load();
+    } catch (_) {
+      // No platform implementation (or a stub that refuses
+      // creation): _controller stays null and build() shows the
+      // fallback card. Raw exception text never reaches the screen.
+      _controller = null;
+    }
+  }
+
+  @override
+  void didUpdateWidget(_WebViewHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.html != widget.html ||
+        oldWidget.baseUri != widget.baseUri) {
+      _load();
+    }
+  }
+
+  void _load() {
+    // Loopback base URL on both platforms: it is the read-access
+    // mechanism on iOS (no allowFileAccess flag is mapped there)
+    // and the uniform media base on Android.
+    final controller = _controller;
+    if (controller == null) return;
+    unawaited(
+      controller.loadHtmlString(
+        widget.html,
+        baseUrl: widget.baseUri?.toString(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) return const _WebViewUnavailableCard();
+    return WebViewWidget(controller: controller);
+  }
+}
+
+/// Card-area fallback for platforms with no WebView implementation
+/// (Linux desktop builds ship none): same white-card language as
+/// Task 12's LoadErrorCard, but deliberately WITHOUT a retry button
+/// — a missing implementation is not a transient failure, so retry
+/// would be meaningless. Raw exception text never reaches the screen.
+class _WebViewUnavailableCard extends StatelessWidget {
+  const _WebViewUnavailableCard();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: Border.all(color: AppTheme.border),
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+          ),
+          child: const Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('当前平台暂不支持卡片预览'),
+              SizedBox(height: 8),
+              Text('此平台没有可用的 WebView 实现，卡片内容无法加载。'),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Loads the first deck's review session from the app documents
+/// directory (ruling R11's session-owner wiring) and shows it.
+/// Shows a loading spinner, an error, or an empty-deck note when
+/// there is nothing to review.
+class ReviewSessionLoader extends StatefulWidget {
+  const ReviewSessionLoader({
+    super.key,
+    this.pageHost,
+    this.settingsStore,
+    this.showAppBar = true,
+    this.refreshSignal,
+    this.hostVisible,
+  });
+
+  final Widget Function(BuildContext context, String html, Bridge bridge)?
+      pageHost;
+
+  /// Shared live audio settings (the same store the 我的 tab's
+  /// settings page edits). Null means default settings.
+  final AudioSettingsStore? settingsStore;
+
+  /// Forwarded to [ReviewPage]: false when this loader IS the
+  /// 复习 tab body (the shell renders the tab bar).
+  final bool showAppBar;
+
+  /// When this notifies (Task 11: after an import), the loader
+  /// re-opens from the store — the tab shell keeps pages alive
+  /// in an IndexedStack, so without this a newly imported deck
+  /// would not appear until an app restart.
+  final Listenable? refreshSignal;
+
+  /// Visibility signal forwarded to [ReviewPage] (Task 16): the
+  /// tab shell (W1) drives it, and the audio-settings push below
+  /// (W2) toggles it. Null means always visible.
+  final ValueNotifier<bool>? hostVisible;
+
+  @override
+  State<ReviewSessionLoader> createState() => _ReviewSessionLoaderState();
+}
+
+class _ReviewSessionLoaderState extends State<ReviewSessionLoader> {
+  late Future<ReviewSession?> _future;
+  ReviewSession? _session;
+  bool _disposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _track(_open());
+    widget.refreshSignal?.addListener(_refresh);
+  }
+
+  /// Tracks a freshly opened session the way initState does, so a
+  /// refresh reuses the same dispose/leak rules.
+  Future<ReviewSession?> _track(Future<ReviewSession?> opened) {
+    return opened.then((session) {
+      // A pop during the load window must not leak the session:
+      // a session arriving after dispose is closed immediately.
+      if (_disposed) {
+        if (session != null) unawaited(session.close());
+      } else {
+        _session = session;
+      }
+      return session;
+    });
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    // Close the previous session before replacing it: it owns a
+    // running media server and an open database.
+    unawaited(_session?.close());
+    _session = null;
+    setState(() {
+      _future = _track(_open());
+    });
+  }
+
+  Future<ReviewSession?> _open() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final base = Directory('${dir.path}/memojourney');
+    return ReviewSession.openFirstDeck(
+      dbPath: '${base.path}/collection.db',
+      mediaDirectory: Directory('${base.path}/media'),
+      settingsStore: widget.settingsStore,
+    );
+  }
+
+  @override
+  void dispose() {
+    // Full cleanup for a loader-owned session: stop the server and
+    // close the database it opened. The flag above covers the
+    // session that arrives after this dispose runs.
+    _disposed = true;
+    widget.refreshSignal?.removeListener(_refresh);
+    unawaited(_session?.close());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<ReviewSession?>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return Center(child: Text('加载失败：${snapshot.error}'));
+        }
+        final session = snapshot.data;
+        if (session == null) {
+          return const Center(child: Text('暂无卡组，请先导入'));
+        }
+        final settingsStore = widget.settingsStore;
+        return ReviewPage(
+          session: session,
+          pageHost: widget.pageHost,
+          showAppBar: widget.showAppBar,
+          hostVisible: widget.hostVisible,
+          onAudioSettingsTap: settingsStore == null
+              ? null
+              : () {
+                  // Task 16 (W2): hide the overlay host before
+                  // pushing a route above it; restore on pop.
+                  // No-op when no signal is wired.
+                  final signal = widget.hostVisible;
+                  if (signal != null) signal.value = false;
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => SettingsPage(
+                        settingsStore: settingsStore,
+                        missingCounts: session.audioService.missingCounts,
+                      ),
+                    ),
+                  ).then((_) {
+                    if (mounted && signal != null) signal.value = true;
+                  });
+                },
+        );
+      },
+    );
+  }
+}

@@ -1,0 +1,1280 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:flutter/material.dart' hide Card;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:memojourney/audio/audio_service.dart';
+import 'package:memojourney/data/anki_database.dart';
+import 'package:memojourney/data/models.dart';
+import 'package:memojourney/data/repositories.dart';
+import 'package:memojourney/features/review/review_page.dart';
+import 'package:memojourney/features/settings/settings_page.dart';
+import 'package:memojourney/import/apkg_importer.dart';
+import 'package:memojourney/media/media_store.dart';
+import 'package:memojourney/render/bridge.dart';
+import 'package:memojourney/scheduling/fsrs6.dart';
+import 'package:sqlite3/sqlite3.dart' as sqlite3;
+import 'package:webview_flutter/webview_flutter.dart';
+
+/// Test page host: renders the page HTML as text instead of a real
+/// WebView (no platform views under `flutter test`). The production
+/// host is the webview_flutter widget; see the report.
+Widget testHost(BuildContext context, String html, Bridge bridge) {
+  return SingleChildScrollView(child: Text(html));
+}
+
+NoteType typeNoteType() => NoteType(
+      id: 1000,
+      name: 'Basic',
+      qfmt: '{{type:Word}}',
+      // No {{type:}} on the answer side: no template comparison
+      // renders (ruling R4 fixture rule).
+      afmt: '{{Word}} — {{Meaning}}',
+      css: '',
+      fieldNames: const ['Word', 'Meaning'],
+    );
+
+NoteType plainNoteType() => NoteType(
+      id: 1000,
+      name: 'Basic',
+      qfmt: '{{Word}}',
+      afmt: '{{Word}} — {{Meaning}}',
+      css: '',
+      fieldNames: const ['Word', 'Meaning'],
+    );
+
+Note testNote() => Note(id: 1, mid: 1, flds: 'afraid\x1f害怕');
+
+/// Fake playback backend: records play requests instead of
+/// producing sound (mirrors the Task 8 audio test fake; test
+/// files do not import each other, so the small fake is
+/// duplicated here).
+class FakePlayer implements AudioPlayerBackend {
+  final List<Uri> played = [];
+
+  @override
+  Future<void> play(Uri uri) async {
+    played.add(uri);
+  }
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> dispose() async {}
+}
+
+/// Sound fixtures (ruling R14): the Word field carries a
+/// question-side sound, the Meaning field an answer-side sound.
+/// The answer template also renders the Word field, so the
+/// question sound must NOT replay on reveal.
+NoteType soundNoteType() => NoteType(
+      id: 1000,
+      name: 'Basic',
+      qfmt: '{{Word}}',
+      afmt: '{{Word}} — {{Meaning}}',
+      css: '',
+      fieldNames: const ['Word', 'Meaning'],
+    );
+
+Note soundNote() => Note(
+      id: 1,
+      mid: 1,
+      flds: 'afraid [sound:word.mp3]\x1f害怕 [sound:example.mp3]',
+    );
+
+Note soundNote2() => Note(
+      id: 2,
+      mid: 1,
+      flds: 'brave [sound:word2.mp3]\x1f勇敢',
+    );
+
+/// Flushes the microtask/event queue so unawaited autoplay work
+/// triggered by reveal()/grade() has run before asserting.
+Future<void> flushMicrotasks() async {
+  for (var i = 0; i < 5; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+/// Reference card from the Task 5 vector: S = 1.0, D = 5.0,
+/// ivl = 1, reviewed when due, so Good previews 4 days.
+Card refCard() => const Card(
+      id: 1,
+      nid: 1,
+      did: 1,
+      ord: 0,
+      due: 1,
+      ivl: 1,
+      type: 2,
+      queue: 2,
+      stability: 1.0,
+      difficulty: 5.0,
+    );
+
+Future<ReviewSession> buildSession({
+  required Card card,
+  required Note note,
+  required NoteType noteType,
+  required Directory mediaDir,
+  DeckConfig? config,
+  bool insertFixtures = false,
+  int? collectionCrt,
+}) async {
+  final db = AnkiDatabase(InMemoryDatabaseBackend());
+  if (insertFixtures) {
+    await NoteRepository(db).insert(note);
+    await NoteTypeRepository(db).insert(noteType);
+    await CardRepository(db).insert(card);
+  }
+  final session = ReviewSession(
+    db: db,
+    deck: Deck(id: 1, name: 'Test'),
+    entries: [ReviewEntry(card: card, note: note, noteType: noteType)],
+    mediaStore: MediaStore(directory: mediaDir),
+    config: config,
+    collectionCrt: collectionCrt,
+  );
+  addTearDown(() async {
+    await session.close();
+  });
+  return session;
+}
+
+/// Builds a single-entry session over the sound fixtures with a
+/// fake playback backend, so autoplay can be observed. Writes
+/// [files] into [mediaDir] (directory-mode store resolves real
+/// files); any referenced file not written renders as missing.
+Future<(ReviewSession, FakePlayer)> buildSoundSession({
+  required Directory mediaDir,
+  AudioSettings settings = const AudioSettings(),
+  List<String> files = const ['word.mp3', 'example.mp3', 'word2.mp3'],
+}) async {
+  for (final name in files) {
+    await File('${mediaDir.path}/$name').writeAsString('');
+  }
+  final player = FakePlayer();
+  final settingsStore = AudioSettingsStore()..update(settings);
+  final store = MediaStore(directory: mediaDir);
+  final session = ReviewSession(
+    db: AnkiDatabase(InMemoryDatabaseBackend()),
+    deck: Deck(id: 1, name: 'Test'),
+    entries: [
+      ReviewEntry(
+        card: refCard(),
+        note: soundNote(),
+        noteType: soundNoteType(),
+      ),
+    ],
+    mediaStore: store,
+    audioService: AudioService(
+      store: store,
+      player: player,
+      settingsStore: settingsStore,
+    ),
+  );
+  addTearDown(() async {
+    await session.close();
+  });
+  return (session, player);
+}
+
+/// Test-only session (Task R3) whose grade() records without
+/// advancing: the real grade completes inside tap+pump
+/// (probe-verified: after tap + single pump the session is already
+/// complete and the grading bar is gone), so the segmented-row test
+/// observes the bar against this stub while the real grade flow
+/// stays covered by the existing grading tests below.
+class _RecordingSession extends ReviewSession {
+  _RecordingSession({
+    required super.db,
+    required super.deck,
+    required super.entries,
+    required super.mediaStore,
+  });
+
+  final List<Rating> graded = [];
+
+  /// Test seam for the in-flight state: the page disables the bar
+  /// while [isGrading] is true.
+  bool gradingOverride = false;
+
+  @override
+  bool get isGrading => gradingOverride;
+
+  @override
+  Future<void> grade(Rating rating) async {
+    graded.add(rating);
+  }
+}
+
+Future<_RecordingSession> _buildRecordingSession({
+  required Directory mediaDir,
+}) async {
+  final db = AnkiDatabase(InMemoryDatabaseBackend());
+  await NoteRepository(db).insert(testNote());
+  await NoteTypeRepository(db).insert(plainNoteType());
+  await CardRepository(db).insert(refCard());
+  final session = _RecordingSession(
+    db: db,
+    deck: Deck(id: 1, name: 'Test'),
+    entries: [
+      ReviewEntry(
+          card: refCard(), note: testNote(), noteType: plainNoteType()),
+    ],
+    mediaStore: MediaStore(directory: mediaDir),
+  );
+  addTearDown(() async {
+    await session.close();
+  });
+  return session;
+}
+
+/// Pumps the review page with the answer shown and returns the
+/// recording session. (Setup only — the R3 sketch's sync helper is
+/// unimplementable as written because session setup is async; the
+/// test's assertions below are the sketch's verbatim.)
+Future<_RecordingSession> _pumpReviewPageWithAnswerShown(
+    WidgetTester tester, Directory mediaDir) async {
+  final session = await _buildRecordingSession(mediaDir: mediaDir);
+  await tester.pumpWidget(
+    MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('显示答案'));
+  await tester.pumpAndSettle();
+  return session;
+}
+
+/// Two-card live session (Task R8): card 1 renders 'card 1', card 2
+/// renders 'card 2' on the question side, so advancing is observable
+/// through the test host's raw HTML text.
+Future<ReviewSession> _buildTwoCardSession({
+  required Directory mediaDir,
+}) async {
+  final db = AnkiDatabase(InMemoryDatabaseBackend());
+  final note1 = Note(id: 1, mid: 1, flds: 'card 1\x1fmeaning 1');
+  final note2 = Note(id: 2, mid: 1, flds: 'card 2\x1fmeaning 2');
+  await NoteRepository(db).insert(note1);
+  await NoteRepository(db).insert(note2);
+  await NoteTypeRepository(db).insert(plainNoteType());
+  const card1 = Card(
+    id: 1,
+    nid: 1,
+    did: 1,
+    ord: 0,
+    due: 1,
+    ivl: 1,
+    type: 2,
+    queue: 2,
+    stability: 1.0,
+    difficulty: 5.0,
+  );
+  const card2 = Card(
+    id: 2,
+    nid: 2,
+    did: 1,
+    ord: 0,
+    due: 1,
+    ivl: 1,
+    type: 2,
+    queue: 2,
+    stability: 1.0,
+    difficulty: 5.0,
+  );
+  await CardRepository(db).insert(card1);
+  await CardRepository(db).insert(card2);
+  final session = ReviewSession(
+    db: db,
+    deck: Deck(id: 1, name: 'Test'),
+    entries: [
+      ReviewEntry(card: card1, note: note1, noteType: plainNoteType()),
+      ReviewEntry(card: card2, note: note2, noteType: plainNoteType()),
+    ],
+    mediaStore: MediaStore(directory: mediaDir),
+  );
+  addTearDown(() async {
+    await session.close();
+  });
+  return session;
+}
+
+/// SlideTransitions of the card switcher ONLY. The page route itself
+/// contributes SlideTransitions, so an unscoped byType finder is
+/// polluted — RED proved it (4 route transitions pre-implementation).
+/// Pre-implementation (no switcher) this finds nothing, which is the
+/// correct RED reason for the slide tests.
+Finder _cardSlideTransitions() => find.descendant(
+      of: find.byType(AnimatedSwitcher),
+      matching: find.byType(SlideTransition),
+    );
+
+/// Pumps the two-card page with card 1's answer shown (grading bar
+/// visible) and returns the live session.
+Future<ReviewSession> _pumpTwoCardsAnswerShown(
+    WidgetTester tester, Directory mediaDir) async {
+  final session = await _buildTwoCardSession(mediaDir: mediaDir);
+  await tester.pumpWidget(
+    MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('显示答案'));
+  await tester.pumpAndSettle();
+  return session;
+}
+
+void main() {
+  late Directory mediaDir;
+
+  setUp(() async {
+    mediaDir = await Directory.systemTemp.createTemp('memo-review-');
+  });
+
+  tearDown(() async {
+    if (await mediaDir.exists()) {
+      await mediaDir.delete(recursive: true);
+    }
+  });
+
+  testWidgets('type field renders input card, otherwise flip card',
+      (tester) async {
+    // Adapted per ruling R13: template-led rendering puts the
+    // input inside the WebView HTML, not a native TextField. The
+    // assertion is on the rendered HTML / controller state.
+    final typeSession = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: typeNoteType(),
+      mediaDir: mediaDir,
+    );
+    expect(typeSession.isInputCard, isTrue);
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: typeSession, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('class="memo-type"'), findsOneWidget);
+
+    final plainSession = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    expect(plainSession.isInputCard, isFalse);
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: plainSession, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('class="memo-type"'), findsNothing);
+  });
+
+  testWidgets('top bar carries elevation (top-bar exception)',
+      (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    final appBar = tester.widget<AppBar>(find.byType(AppBar));
+    expect(appBar.elevation, 4.0);
+  });
+
+  testWidgets('grading shows interval previews', (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('显示答案'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('4 天'), findsOneWidget);
+    expect(find.textContaining('10 分钟'), findsOneWidget);
+  });
+
+  testWidgets('grading is one segmented row with near-black selection',
+      (tester) async {
+    final session =
+        await _pumpReviewPageWithAnswerShown(tester, mediaDir);
+    expect(find.byType(SegmentedButton), findsOneWidget);
+    await tester.tap(find.text('良好'));
+    await tester.pump();
+    final bar =
+        tester.widget<SegmentedButton>(find.byType(SegmentedButton));
+    expect(bar.selected, {'良好'});
+    expect(session.graded, [Rating.good]);
+  });
+
+  testWidgets('grading bar is disabled while a grade is in flight',
+      (tester) async {
+    final session =
+        await _pumpReviewPageWithAnswerShown(tester, mediaDir);
+    session.gradingOverride = true;
+    session.notifyListeners();
+    await tester.pump();
+    final bar =
+        tester.widget<SegmentedButton>(find.byType(SegmentedButton));
+    expect(bar.onSelectionChanged, isNull);
+  });
+
+  testWidgets('no comparison card below input', (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: typeNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('显示答案'));
+    await tester.pumpAndSettle();
+    expect(find.text('对照卡'), findsNothing);
+    // Markup-anchored (Task 14): the harmonization style block
+    // legitimately mentions this class name as a CSS selector,
+    // so the no-comparison property must be asserted on the
+    // element, not on the bare substring.
+    expect(session.renderAnswer(),
+        isNot(contains('<span class="memo-type-answer"')));
+  });
+
+  testWidgets('grading advances to completion', (tester) async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('显示答案'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('良好'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('复习完成'), findsOneWidget);
+    expect(find.textContaining('已复习 1 张'), findsOneWidget);
+  });
+
+  test('grading persists card and revlog and advances', () async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.good);
+    final stored =
+        await CardRepository(session.db).getById(1);
+    expect(stored, isNotNull);
+    expect(stored!.ivl, 4);
+    expect(stored.stability, greaterThan(4.0));
+    final logs = await RevlogRepository(session.db).getByCard(1);
+    expect(logs, hasLength(1));
+    expect(logs.single.ease, Rating.good.value);
+    expect(session.reviewedCount, 1);
+    expect(session.isComplete, isTrue);
+  });
+
+  test('Again presents lapse step and lapses the card', () async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    expect(session.previews[Rating.again], '10 分钟');
+    await session.grade(Rating.again);
+    final stored =
+        await CardRepository(session.db).getById(1);
+    expect(stored, isNotNull);
+    expect(stored!.type, 3);
+    expect(stored.stability, lessThan(1.0));
+    final logs = await RevlogRepository(session.db).getByCard(1);
+    expect(logs.single.ease, Rating.again.value);
+  });
+
+  test('relearning card graduates on Good', () async {
+    const lapsed = Card(
+      id: 1,
+      nid: 1,
+      did: 1,
+      ord: 0,
+      type: 3,
+      queue: 1,
+      ivl: 1,
+      stability: 0.3168,
+      difficulty: 8.3418,
+    );
+    final session = await buildSession(
+      card: lapsed,
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.good);
+    final stored =
+        await CardRepository(session.db).getById(1);
+    expect(stored, isNotNull);
+    expect(stored!.type, 2);
+    expect(stored.ivl, greaterThanOrEqualTo(1));
+  });
+
+  test('new card uses learning steps for previews', () async {
+    const newCard = Card(id: 1, nid: 1, did: 1, ord: 0, type: 0);
+    final session = await buildSession(
+      card: newCard,
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    expect(session.previews[Rating.again], '1 分钟');
+    expect(session.previews[Rating.good], '1 天');
+  });
+
+  test('ReviewSession.open wires store and server from paths',
+      () async {
+    final base =
+        await Directory.systemTemp.createTemp('memo-open-');
+    addTearDown(() async {
+      if (await base.exists()) {
+        await base.delete(recursive: true);
+      }
+    });
+    final dbPath = '${base.path}/nested/collection.db';
+    final mediaDirectory = Directory('${base.path}/media');
+    await Directory(File(dbPath).parent.path).create(recursive: true);
+    final setupDb = AnkiDatabase.openFile(dbPath);
+    await DeckRepository(setupDb).insert(Deck(id: 1, name: 'D'));
+    await NoteRepository(setupDb).insert(testNote());
+    await NoteTypeRepository(setupDb).insert(plainNoteType());
+    await CardRepository(setupDb).insert(refCard());
+    // Collection created 5 days ago, so refCard (due 1, an Anki
+    // day number) is due and stays in the queue.
+    final openNow = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    await setupDb.setMeta('crt', openNow - 5 * 86400);
+    await setupDb.close();
+    final session = await ReviewSession.open(
+      dbPath: dbPath,
+      mediaDirectory: mediaDirectory,
+      deckId: 1,
+    );
+    addTearDown(() async {
+      await session.close();
+    });
+    expect(session.entries, hasLength(1));
+    expect(session.mediaBaseUri, isNotNull);
+    expect(session.deck.name, 'D');
+  });
+
+  test('graded review card due uses the Anki anchor', () async {
+    // Collection created 100 days ago: today is Anki day ~100, so
+    // a Good grade (interval 4 on the Task 5 reference fixture)
+    // must land on today + 4 — not epoch-day (~20000) + 4, which
+    // desktop Anki would read as decades out.
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final crt = nowSeconds - 100 * 86400;
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+      collectionCrt: crt,
+    );
+    await session.grade(Rating.good);
+    final stored = await CardRepository(session.db).getById(1);
+    expect(stored, isNotNull);
+    expect(stored!.ivl, 4);
+    final todayAnkiDay =
+        (DateTime.now().millisecondsSinceEpoch ~/ 1000 - crt) ~/ 86400;
+    expect(stored.due, todayAnkiDay + stored.ivl);
+    // The anchor proof: an epoch-day due would be ~20000+.
+    expect(stored.due, lessThan(1000));
+  });
+
+  test('session queue contains only due cards', () async {
+    final base = await Directory.systemTemp.createTemp('memo-due-');
+    addTearDown(() async {
+      if (await base.exists()) {
+        await base.delete(recursive: true);
+      }
+    });
+    final dbPath = '${base.path}/collection.db';
+    final mediaDirectory = Directory('${base.path}/media');
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final crt = nowSeconds - 100 * 86400; // today = Anki day 100
+    final setupDb = AnkiDatabase.openFile(dbPath);
+    await DeckRepository(setupDb).insert(Deck(id: 1, name: 'D'));
+    await NoteRepository(setupDb).insert(testNote());
+    await NoteTypeRepository(setupDb).insert(plainNoteType());
+    await setupDb.setMeta('crt', crt);
+    // New card: always due.
+    await CardRepository(setupDb).insert(
+        const Card(id: 1, nid: 1, did: 1, ord: 0, type: 0));
+    // Review card due in the past (day 99).
+    await CardRepository(setupDb).insert(const Card(
+        id: 2, nid: 1, did: 1, ord: 0, type: 2, due: 99, ivl: 5));
+    // Review card due in the future (day 130).
+    await CardRepository(setupDb).insert(const Card(
+        id: 3, nid: 1, did: 1, ord: 0, type: 2, due: 130, ivl: 5));
+    // Relearning card whose step elapsed.
+    await CardRepository(setupDb).insert(Card(
+        id: 4, nid: 1, did: 1, ord: 0, type: 3, due: nowSeconds - 60));
+    // Relearning card whose step has not elapsed.
+    await CardRepository(setupDb).insert(Card(
+        id: 5, nid: 1, did: 1, ord: 0, type: 3, due: nowSeconds + 3600));
+    await setupDb.close();
+    final session = await ReviewSession.open(
+      dbPath: dbPath,
+      mediaDirectory: mediaDirectory,
+      deckId: 1,
+    );
+    addTearDown(() async {
+      await session.close();
+    });
+    expect(session.entries.map((e) => e.card.id).toSet(), {1, 2, 4});
+  });
+
+  test('side sounds split question from answer', () async {
+    final (session, _) = await buildSoundSession(mediaDir: mediaDir);
+    expect(session.questionSounds(), ['word.mp3']);
+    // The answer template renders the Word field too, so the
+    // question sound must not appear in the answer-side list.
+    expect(session.answerSounds(), ['example.mp3']);
+  });
+
+  test('autoplay plays question-side sounds on show', () async {
+    final (session, player) = await buildSoundSession(mediaDir: mediaDir);
+    await session.autoplayQuestion();
+    expect(
+      player.played.map((u) => u.pathSegments.last),
+      ['word.mp3'],
+    );
+  });
+
+  test('autoplay does not fire when muted', () async {
+    final (session, player) = await buildSoundSession(
+      mediaDir: mediaDir,
+      settings: const AudioSettings(muted: true),
+    );
+    await session.autoplayQuestion();
+    expect(player.played, isEmpty);
+  });
+
+  test('autoplay does not fire when the word switch is off', () async {
+    final (session, player) = await buildSoundSession(
+      mediaDir: mediaDir,
+      settings: const AudioSettings(autoplayWord: false),
+    );
+    await session.autoplayQuestion();
+    expect(player.played, isEmpty);
+  });
+
+  test('reveal autoplays answer-side sounds only', () async {
+    final (session, player) = await buildSoundSession(
+      mediaDir: mediaDir,
+      settings: const AudioSettings(autoplayExample: true),
+    );
+    session.reveal();
+    await flushMicrotasks();
+    expect(
+      player.played.map((u) => u.pathSegments.last),
+      ['example.mp3'],
+    );
+  });
+
+  test('reveal does not autoplay when the example switch is off',
+      () async {
+    final (session, player) = await buildSoundSession(mediaDir: mediaDir);
+    session.reveal();
+    await flushMicrotasks();
+    expect(player.played, isEmpty);
+  });
+
+  test('autoplay skips sounds whose files are missing', () async {
+    // word.mp3 is referenced but not written: it renders as a
+    // greyed missing button, and autoplay must not attempt it.
+    final (session, player) = await buildSoundSession(
+      mediaDir: mediaDir,
+      files: const ['example.mp3'],
+    );
+    await session.autoplayQuestion();
+    expect(player.played, isEmpty);
+  });
+
+  test('manual template-sound playback still works via the bridge',
+      () async {
+    final (session, player) = await buildSoundSession(mediaDir: mediaDir);
+    final reply = await session.bridge.request(
+      {'type': 'playAudio', 'src': 'word.mp3'},
+    );
+    expect(reply['status'], 'ok');
+    expect(
+      player.played.map((u) => u.pathSegments.last),
+      ['word.mp3'],
+    );
+    await session.bridge.request(
+      {'type': 'playAudio', 'src': 'gone.mp3'},
+    );
+    expect(player.played, hasLength(1));
+  });
+
+  test('grading advances autoplay to the next card', () async {
+    await File('${mediaDir.path}/word.mp3').writeAsString('');
+    await File('${mediaDir.path}/word2.mp3').writeAsString('');
+    final player = FakePlayer();
+    final store = MediaStore(directory: mediaDir);
+    final db = AnkiDatabase(InMemoryDatabaseBackend());
+    await NoteRepository(db).insert(soundNote());
+    await NoteRepository(db).insert(soundNote2());
+    await NoteTypeRepository(db).insert(soundNoteType());
+    await CardRepository(db).insert(refCard());
+    const secondCard = Card(
+      id: 2,
+      nid: 2,
+      did: 1,
+      ord: 0,
+      due: 1,
+      ivl: 1,
+      type: 2,
+      queue: 2,
+      stability: 1.0,
+      difficulty: 5.0,
+    );
+    await CardRepository(db).insert(secondCard);
+    final session = ReviewSession(
+      db: db,
+      deck: Deck(id: 1, name: 'Test'),
+      entries: [
+        ReviewEntry(
+          card: refCard(),
+          note: soundNote(),
+          noteType: soundNoteType(),
+        ),
+        ReviewEntry(
+          card: secondCard,
+          note: soundNote2(),
+          noteType: soundNoteType(),
+        ),
+      ],
+      mediaStore: store,
+      audioService: AudioService(store: store, player: player),
+    );
+    addTearDown(() async {
+      await session.close();
+    });
+    await session.grade(Rating.good);
+    await flushMicrotasks();
+    expect(
+      player.played.map((u) => u.pathSegments.last),
+      ['word2.mp3'],
+    );
+  });
+
+  testWidgets('ReviewPage autoplays question sounds on first show',
+      (tester) async {
+    // File writes are real async I/O: inside testWidgets they
+    // must run via runAsync, or the FakeAsync zone never
+    // completes them and the test hangs.
+    final built = await tester
+        .runAsync(() => buildSoundSession(mediaDir: mediaDir));
+    final (session, player) = built!;
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      player.played.map((u) => u.pathSegments.last),
+      ['word.mp3'],
+    );
+  });
+
+  test('Again on a relearning card restarts the lapse', () async {
+    const lapsed = Card(
+      id: 1,
+      nid: 1,
+      did: 1,
+      ord: 0,
+      type: 3,
+      queue: 1,
+      ivl: 1,
+      stability: 0.3168,
+      difficulty: 8.3418,
+    );
+    final session = await buildSession(
+      card: lapsed,
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.again);
+    final stored = await CardRepository(session.db).getById(1);
+    expect(stored, isNotNull);
+    // Type stays 3 (lapse restarts, card does not graduate) and
+    // queue stays 1; due resets to now + first lapse step.
+    expect(stored!.type, 3);
+    expect(stored.queue, 1);
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    expect(stored.due, greaterThan(nowSeconds));
+    expect(stored.due, lessThanOrEqualTo(nowSeconds + 600));
+    final logs = await RevlogRepository(session.db).getByCard(1);
+    expect(logs.single.ease, Rating.again.value);
+  });
+
+  test('grading sets queue alongside type', () async {
+    // Review card graded Good: type 2, queue 2.
+    var session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.good);
+    var stored = await CardRepository(session.db).getById(1);
+    expect(stored!.type, 2);
+    expect(stored.queue, 2);
+    // Review card graded Again: type 3, queue 1.
+    session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.again);
+    stored = await CardRepository(session.db).getById(1);
+    expect(stored!.type, 3);
+    expect(stored.queue, 1);
+    // Relearning card graduating on Good: type 2, queue 2.
+    const lapsed = Card(
+      id: 1,
+      nid: 1,
+      did: 1,
+      ord: 0,
+      type: 3,
+      queue: 1,
+      ivl: 1,
+      stability: 0.3168,
+      difficulty: 8.3418,
+    );
+    session = await buildSession(
+      card: lapsed,
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.good);
+    stored = await CardRepository(session.db).getById(1);
+    expect(stored!.type, 2);
+    expect(stored.queue, 2);
+    // New card graded Again: stays type 0, queue 0.
+    const newCard = Card(id: 1, nid: 1, did: 1, ord: 0, type: 0);
+    session = await buildSession(
+      card: newCard,
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    await session.grade(Rating.again);
+    stored = await CardRepository(session.db).getById(1);
+    expect(stored!.type, 0);
+    expect(stored.queue, 0);
+  });
+
+  test('concurrent grades grade a card only once', () async {
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+      insertFixtures: true,
+    );
+    // Two grades fired without awaiting the first (a double-tap):
+    // the session-side guard ignores the second, so exactly one
+    // revlog exists and the session advanced exactly once.
+    final first = session.grade(Rating.good);
+    final second = session.grade(Rating.good);
+    await Future.wait([first, second]);
+    expect(session.reviewedCount, 1);
+    expect(session.isGrading, isFalse);
+    final logs = await RevlogRepository(session.db).getByCard(1);
+    expect(logs, hasLength(1));
+  });
+
+  test('cross-deck sessions use each deck\'s own crt', () async {
+    final base = await Directory.systemTemp.createTemp('memo-crossdeck-');
+    addTearDown(() async {
+      if (await base.exists()) await base.delete(recursive: true);
+    });
+    final mediaDirectory = Directory('${base.path}/media');
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final crtA = nowSeconds - 100 * 86400; // Deck A: today = day 100.
+    final crtB = nowSeconds - 10 * 86400; // Deck B: today = day 10.
+    final packageA = await buildPackage(
+      dir: base,
+      filename: 'a.apkg',
+      crt: crtA,
+      decks: {1: 'A'},
+      cards: [
+        (id: 1, nid: 1, did: 1, type: 2, due: 99),
+      ],
+    );
+    final packageB = await buildPackage(
+      dir: base,
+      filename: 'b.apkg',
+      crt: crtB,
+      decks: {2: 'B'},
+      cards: [
+        (id: 2, nid: 2, did: 2, type: 2, due: 50),
+      ],
+    );
+    final dbPath = '${base.path}/collection.db';
+    final db = AnkiDatabase.openFile(dbPath);
+    await ApkgImporter(db: db, mediaDirectory: mediaDirectory)
+        .import(packageA);
+    await ApkgImporter(db: db, mediaDirectory: mediaDirectory)
+        .import(packageB);
+    // Per-deck keys + global fallback (last import wins globally).
+    expect(await db.meta('crt_1'), crtA);
+    expect(await db.meta('crt_2'), crtB);
+    expect(await db.meta('crt'), crtB);
+    await db.close();
+    // Deck A's card (due 99) is due under A's anchor (today 100)
+    // even though the global crt is B's (today 10): a global-only
+    // anchor would wrongly exclude it.
+    final sessionA = await ReviewSession.open(
+      dbPath: dbPath,
+      mediaDirectory: mediaDirectory,
+      deckId: 1,
+    );
+    addTearDown(() async {
+      await sessionA.close();
+    });
+    expect(sessionA.entries.map((e) => e.card.id), [1]);
+    expect(sessionA.collectionCrt, crtA);
+    // Deck B's card (due 50) is NOT due under B's anchor (today
+    // 10) even though it would be due under A's anchor.
+    final sessionB = await ReviewSession.open(
+      dbPath: dbPath,
+      mediaDirectory: mediaDirectory,
+      deckId: 2,
+    );
+    addTearDown(() async {
+      await sessionB.close();
+    });
+    expect(sessionB.entries, isEmpty);
+    expect(sessionB.collectionCrt, crtB);
+  });
+
+  testWidgets('WebView 平台创建失败时显示友好卡片而非红屏', (tester) async {
+    // Production host (no pageHost): the test host has no
+    // WebViewPlatform implementation, exactly like Linux desktop,
+    // so _WebViewHost's controller creation fails here.
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
+    expect(find.byType(ErrorWidget), findsNothing);
+    expect(find.textContaining('WebViewPlatform'), findsNothing);
+    expect(find.textContaining('Failed assertion'), findsNothing);
+  });
+
+  testWidgets('可见性信号为 false 时不建 WebViewHost', (tester) async {
+    // Production host (no pageHost): invisible must render a
+    // layout-preserving placeholder — no host widget, no fallback
+    // card — while the page chrome stays intact.
+    final session = await buildSession(
+      card: refCard(),
+      note: testNote(),
+      noteType: plainNoteType(),
+      mediaDir: mediaDir,
+    );
+    final visible = ValueNotifier<bool>(false);
+    await tester.pumpWidget(
+      MaterialApp(home: ReviewPage(session: session, hostVisible: visible)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(WebViewWidget), findsNothing);
+    expect(find.text('当前平台暂不支持卡片预览'), findsNothing);
+    expect(find.text('显示答案'), findsOneWidget);
+    // Flipping the signal remounts the host: in the test env
+    // (no native implementation) that surfaces as the fallback.
+    visible.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
+  });
+
+  testWidgets('音量图标 push 设置页时隐藏 host，pop 后恢复', (tester) async {
+    // Production loader wiring (not a hand-wired callback): the
+    // loader owns the push, so the toggle must live in it.
+    // Mock path_provider the way the Task 12 loader tests do,
+    // and build a file-backed app-schema store with one due card.
+    final docsDir = Directory('/tmp/memo-t16-loader');
+    if (docsDir.existsSync()) docsDir.deleteSync(recursive: true);
+    docsDir.createSync(recursive: true);
+    addTearDown(() {
+      if (docsDir.existsSync()) docsDir.deleteSync(recursive: true);
+    });
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+      if (call.method == 'getApplicationDocumentsDirectory') {
+        return docsDir.path;
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final visible = ValueNotifier<bool>(true);
+    final settingsStore = AudioSettingsStore();
+    await tester.runAsync(() async {
+      final storeDir = Directory('${docsDir.path}/memojourney')
+        ..createSync(recursive: true);
+      final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+      await DeckRepository(db).insert(Deck(id: 1, name: 'Test'));
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await NoteRepository(db).insert(testNote());
+      await CardRepository(db).insert(const Card(
+        id: 1,
+        nid: 1,
+        did: 1,
+        ord: 0,
+        due: 0,
+        ivl: 0,
+        type: 0,
+        queue: 0,
+      ));
+      await db.close();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewSessionLoader(
+            settingsStore: settingsStore,
+            showAppBar: true,
+            hostVisible: visible,
+          ),
+        ),
+      );
+      for (var i = 0; i < 100; i++) {
+        await tester.pump();
+        if (find
+            .text('当前平台暂不支持卡片预览')
+            .evaluate()
+            .isNotEmpty) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    });
+    expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.volume_up));
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(find.text('当前平台暂不支持卡片预览'), findsNothing);
+    expect(visible.value, isFalse);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
+    expect(visible.value, isTrue);
+  });
+
+  group('Task R8: card slide', () {
+    testWidgets('card slides on grade, next card after settle',
+        (tester) async {
+      await _pumpTwoCardsAnswerShown(tester, mediaDir);
+      // Fix wave M3: pin the plan's verbatim slide magnitudes.
+      final switcher =
+          tester.widget<AnimatedSwitcher>(find.byType(AnimatedSwitcher));
+      expect(switcher.duration, const Duration(milliseconds: 300));
+      expect(switcher.switchInCurve, Curves.easeOut);
+      expect(switcher.switchOutCurve, Curves.easeOut);
+      await tester.tap(find.text('良好'));
+      await tester.pump(const Duration(milliseconds: 150));
+      // Mid-transition: incoming + outgoing switcher transitions
+      // both present (route transitions excluded by the scoping).
+      expect(_cardSlideTransitions(), findsNWidgets(2));
+      await tester.pumpAndSettle();
+      // The test host renders HTML as one Text: match by substring.
+      expect(find.textContaining('card 2'), findsOneWidget);
+    });
+
+    testWidgets('reduce-motion swaps instantly', (tester) async {
+      final session = await _buildTwoCardSession(mediaDir: mediaDir);
+      // The brief's bare MediaQueryData sketch would zero the viewport
+      // size; copy the ambient (view) data and flip only the flag.
+      await tester.pumpWidget(
+        Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(disableAnimations: true),
+            child: MaterialApp(
+              home: ReviewPage(session: session, pageHost: testHost),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('良好'));
+      await tester.pump();
+      expect(find.textContaining('card 2'), findsOneWidget);
+    });
+
+    testWidgets('double-tap mid-slide grades exactly once',
+        (tester) async {
+      final session =
+          await _pumpReviewPageWithAnswerShown(tester, mediaDir);
+      await tester.tap(find.text('良好'));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.tap(find.text('良好'));
+      await tester.pumpAndSettle();
+      expect(session.graded, hasLength(1));
+    });
+
+    testWidgets('first card appears without a slide', (tester) async {
+      final session = await _buildTwoCardSession(mediaDir: mediaDir);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewPage(session: session, pageHost: testHost),
+        ),
+      );
+      // No settle: the first frame already shows the card at rest —
+      // AnimatedSwitcher starts its initial child at value 1.0, so
+      // there is exactly one transition widget, at rest position.
+      // (The brief's findsNothing sketch cannot pass with any
+      // AnimatedSwitcher: the current child is always wrapped in
+      // the transition widget; rest position + single widget is the
+      // faithful check for "no entrance animation".)
+      expect(_cardSlideTransitions(), findsNWidgets(1));
+      final slide =
+          tester.widget<SlideTransition>(_cardSlideTransitions());
+      expect(slide.position.value, Offset.zero);
+      // Reveal is the same card id, so it must not slide either:
+      // still exactly one transition, still at rest.
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      expect(_cardSlideTransitions(), findsNWidgets(1));
+      expect(
+        tester
+            .widget<SlideTransition>(_cardSlideTransitions())
+            .position
+            .value,
+        Offset.zero,
+      );
+    });
+  });
+}
+
+/// Builds a minimal .apkg in [dir]: one Basic model (one
+/// template), the given decks, one note per card nid, and the
+/// given collection crt. Follows the dconf test's in-test build
+/// pattern (deck_home_test.dart).
+Future<String> buildPackage({
+  required Directory dir,
+  required String filename,
+  required int crt,
+  required Map<int, String> decks,
+  required List<({int id, int nid, int did, int type, int due})> cards,
+}) async {
+  final collectionPath = '${dir.path}/$filename.sqlite';
+  final src = sqlite3.sqlite3.open(collectionPath);
+  src.execute(
+      'CREATE TABLE col (models TEXT, decks TEXT, dconf TEXT, crt INTEGER)');
+  src.execute(
+      'CREATE TABLE notes (id INTEGER, guid TEXT, mid INTEGER, mod INTEGER, usn INTEGER, tags TEXT, flds TEXT)');
+  src.execute(
+      'CREATE TABLE cards (id INTEGER, nid INTEGER, did INTEGER, ord INTEGER, mod INTEGER, usn INTEGER, type INTEGER, queue INTEGER, due INTEGER, ivl INTEGER, factor INTEGER, reps INTEGER, lapses INTEGER)');
+  final models = jsonEncode({
+    '1': {
+      'id': 1,
+      'name': 'Basic',
+      'css': '',
+      'flds': [
+        {'name': 'Front'},
+        {'name': 'Back'},
+      ],
+      'tmpls': [
+        {'name': 'Card 1', 'qfmt': '{{Front}}', 'afmt': '{{Back}}'},
+      ],
+    },
+  });
+  final decksJson = jsonEncode({
+    for (final entry in decks.entries)
+      '${entry.key}': {'id': entry.key, 'name': entry.value},
+  });
+  src.execute(
+    'INSERT INTO col (models, decks, dconf, crt) VALUES (?, ?, ?, ?)',
+    [models, decksJson, null, crt],
+  );
+  for (final nid in cards.map((c) => c.nid).toSet()) {
+    src.execute(
+      'INSERT INTO notes (id, guid, mid, mod, usn, tags, flds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [nid, 'g$nid', 1, 0, 0, '', 'front\x1fback'],
+    );
+  }
+  for (final card in cards) {
+    src.execute(
+      'INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        card.id,
+        card.nid,
+        card.did,
+        0,
+        0,
+        0,
+        card.type,
+        card.type == 2 ? 2 : 1,
+        card.due,
+        5,
+        0,
+        0,
+        0,
+      ],
+    );
+  }
+  src.close();
+  final collectionBytes = await File(collectionPath).readAsBytes();
+  final archive = Archive()
+    ..addFile(ArchiveFile(
+      'collection.anki2',
+      collectionBytes.length,
+      collectionBytes,
+    ))
+    ..addFile(ArchiveFile('media', 2, utf8.encode('{}')));
+  final packagePath = '${dir.path}/$filename';
+  await File(packagePath).writeAsBytes(ZipEncoder().encode(archive));
+  return packagePath;
+}

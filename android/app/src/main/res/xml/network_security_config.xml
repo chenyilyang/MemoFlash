@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Task 13: permit cleartext ONLY for the loopback media server
+     (LocalMediaServer binds http://127.0.0.1:<port> and serves
+     card images to the WebView). Every other domain keeps
+     Android's default cleartext block. -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false">
+  </base-config>
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="false">127.0.0.1</domain>
+    <domain includeSubdomains="false">localhost</domain>
+  </domain-config>
+</network-security-config>
