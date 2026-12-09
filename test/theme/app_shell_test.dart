@@ -127,6 +127,7 @@ void main() {
     expect(activeIconFinder, findsOneWidget);
 
     var foundRaisedIconBase = false;
+    BorderRadiusGeometry? activeIconBorderRadius;
     tester.element(activeIconFinder).visitAncestorElements((element) {
       final widget = element.widget;
       if (widget is NavigationBar) {
@@ -134,11 +135,17 @@ void main() {
       }
       if (widget is Container && widget.decoration is BoxDecoration) {
         foundRaisedIconBase = true;
+        activeIconBorderRadius =
+            (widget.decoration as BoxDecoration).borderRadius;
         return false;
       }
       return true;
     });
     expect(foundRaisedIconBase, isTrue);
+    // The raised base is a true ellipse matching its shadow's
+    // silhouette (36x30 box, radii 18x15), not a rounded rect.
+    expect(activeIconBorderRadius,
+        BorderRadius.all(Radius.elliptical(18.0, 15.0)));
   });
 
   testWidgets('no deep-teal residue in the shell widget tree', (tester) async {

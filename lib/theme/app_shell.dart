@@ -103,7 +103,12 @@ class _AppShellState extends State<AppShell> {
                         height: 30.0,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12.0),
+                          // True ellipse (radii = half the 36x30 box) so
+                          // the raised base matches the elliptical
+                          // silhouette of its own neumorphic shadow;
+                          // a plain rounded rect reads circular against it.
+                          borderRadius:
+                              BorderRadius.all(Radius.elliptical(18.0, 15.0)),
                           gradient: const LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
