@@ -1,9 +1,78 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 import 'package:memojourney/audio/audio_service.dart';
 import 'package:memojourney/features/settings/settings_page.dart';
 import 'package:memojourney/media/media_store.dart';
 import 'package:memojourney/theme/app_theme.dart';
+import 'package:memojourney/translation/language_catalog.dart';
+import 'package:memojourney/translation/translation_backend.dart';
+import 'package:memojourney/translation/translation_cache.dart';
+import 'package:memojourney/translation/translation_service.dart';
+import 'package:memojourney/translation/translation_settings.dart';
+
+class _FakeTranslatorBackend implements TranslationEngineBackend {
+  bool available = true;
+  bool failDelete = false;
+  bool throwOnDelete = false;
+  final List<(TranslateLanguage, bool)> downloadCalls =
+      <(TranslateLanguage, bool)>[];
+  final List<TranslateLanguage> deleteCalls = <TranslateLanguage>[];
+  final Set<TranslateLanguage> downloaded = <TranslateLanguage>{};
+
+  @override
+  Future<bool> checkAvailability() async => available;
+
+  @override
+  Future<bool> isModelDownloaded(TranslateLanguage language) async =>
+      downloaded.contains(language);
+
+  @override
+  Future<bool> downloadModel(
+    TranslateLanguage language, {
+    bool isWifiRequired = true,
+  }) async {
+    downloadCalls.add((language, isWifiRequired));
+    downloaded.add(language);
+    return true;
+  }
+
+  @override
+  Future<bool> deleteModel(TranslateLanguage language) async {
+    deleteCalls.add(language);
+    if (throwOnDelete) {
+      throw Exception('raw delete failure');
+    }
+    if (failDelete) return false;
+    downloaded.remove(language);
+    return true;
+  }
+
+  @override
+  Future<String> translate({
+    required String text,
+    required TranslateLanguage source,
+    required TranslateLanguage target,
+  }) async =>
+      text;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeLangIdBackend implements LanguageIdBackend {
+  bool available = true;
+
+  @override
+  Future<bool> checkAvailability() async => available;
+
+  @override
+  Future<List<LanguageCandidate>> identifyPossibleLanguages(String text) async =>
+      const [];
+
+  @override
+  Future<void> dispose() async {}
+}
 
 void main() {
   testWidgets('settings switches update the store', (tester) async {
@@ -293,6 +362,203 @@ void main() {
       final wordOff = trackDecoration('settings-toggle-autoplay-word');
       expect(wordOff.color, AppTheme.surface);
       expect(wordOff.boxShadow, AppTheme.insetMd);
+    });
+  });
+
+  group('Draft E translation settings', () {
+    testWidgets('shows Draft E translation panel, opens TranslateLanguage.values picker, and predownloads on Wi-Fi', (tester) async {
+      final settingsStore = TranslationSettingsStore(deviceLocaleTag: 'en-US');
+      final translator = _FakeTranslatorBackend();
+      final langId = _FakeLangIdBackend();
+      final service = TranslationService(
+        settingsStore: settingsStore,
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await service.ensureAvailabilityChecked();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(
+            settingsStore: AudioSettingsStore(),
+            translationSettingsStore: settingsStore,
+            translationService: service,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('翻译'), findsOneWidget);
+      expect(find.text('目标语言'), findsOneWidget);
+      expect(find.byKey(const ValueKey('settings-target-language-row')), findsOneWidget);
+      expect(find.text('English（英语）'), findsOneWidget);
+      expect(find.byType(Switch), findsNothing);
+
+      final panel = find.ancestor(
+        of: find.text('目标语言'),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is Container &&
+              w.decoration is BoxDecoration &&
+              (w.decoration! as BoxDecoration).color == AppTheme.card &&
+              (w.decoration! as BoxDecoration).boxShadow == AppTheme.raisedMd,
+        ),
+      );
+      expect(panel, findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('settings-target-language-row')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('选择目标语言'), findsOneWidget);
+      // Verify ordered list starts with Chinese from TranslateLanguage.values
+      final expectedJa = LanguageCatalog.displayName(TranslateLanguage.japanese);
+      await tester.tap(find.text(expectedJa));
+      await tester.pumpAndSettle();
+
+      expect(settingsStore.settings.targetLanguage, TranslateLanguage.japanese);
+      expect(
+        translator.downloadCalls,
+        contains((TranslateLanguage.japanese, true)),
+      );
+      expect(find.text(expectedJa), findsOneWidget);
+      expect(find.text('离线模型已就绪'), findsOneWidget);
+    });
+
+    testWidgets('unavailable translation shows friendly status without raw errors', (tester) async {
+      final settingsStore = TranslationSettingsStore(deviceLocaleTag: 'zh-CN');
+      final translator = _FakeTranslatorBackend()..available = false;
+      final langId = _FakeLangIdBackend()..available = false;
+      final service = TranslationService(
+        settingsStore: settingsStore,
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await service.ensureAvailabilityChecked();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(
+            settingsStore: AudioSettingsStore(),
+            translationSettingsStore: settingsStore,
+            translationService: service,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('暂不支持'), findsOneWidget);
+      expect(find.textContaining('Exception'), findsNothing);
+    });
+
+    testWidgets('Chinese language keeps exact note wording in settings and picker sheet', (tester) async {
+      final settingsStore = TranslationSettingsStore(deviceLocaleTag: 'zh-CN');
+      final service = TranslationService(
+        settingsStore: settingsStore,
+        translatorBackend: _FakeTranslatorBackend(),
+        languageIdBackend: _FakeLangIdBackend(),
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await service.ensureAvailabilityChecked();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(
+            settingsStore: AudioSettingsStore(),
+            translationSettingsStore: settingsStore,
+            translationService: service,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      const expectedNote = '端侧模型使用单一中文代码，不区分简繁体';
+      expect(find.text(expectedNote), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('settings-target-language-row')));
+      await tester.pumpAndSettle();
+      expect(find.text(expectedNote), findsNWidgets(2));
+    });
+
+    testWidgets('downloaded models management page lists and deletes individual models with Draft E styling', (tester) async {
+      final settingsStore = TranslationSettingsStore(deviceLocaleTag: 'zh-CN');
+      final translator = _FakeTranslatorBackend()
+        ..downloaded.addAll([
+          TranslateLanguage.chinese,
+          TranslateLanguage.english,
+        ]);
+      final service = TranslationService(
+        settingsStore: settingsStore,
+        translatorBackend: translator,
+        languageIdBackend: _FakeLangIdBackend(),
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await service.ensureAvailabilityChecked();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(
+            settingsStore: AudioSettingsStore(),
+            translationSettingsStore: settingsStore,
+            translationService: service,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final modelsRow = find.byKey(const ValueKey('settings-downloaded-models-row'));
+      expect(modelsRow, findsOneWidget);
+      expect(find.text('已下载模型'), findsOneWidget);
+      expect(find.text('2 个'), findsOneWidget);
+
+      await tester.tap(modelsRow);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TranslationModelsPage), findsOneWidget);
+      expect(find.byType(Switch), findsNothing);
+      final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+      expect(scaffold.backgroundColor, AppTheme.canvas);
+
+      expect(
+        find.text(LanguageCatalog.displayName(TranslateLanguage.chinese)),
+        findsOneWidget,
+      );
+      expect(
+        find.text(LanguageCatalog.displayName(TranslateLanguage.english)),
+        findsOneWidget,
+      );
+
+      // Delete English model
+      await tester.tap(find.byKey(const ValueKey('delete-model-en')));
+      await tester.pumpAndSettle();
+
+      expect(translator.deleteCalls, [TranslateLanguage.english]);
+      expect(
+        find.text(LanguageCatalog.displayName(TranslateLanguage.english)),
+        findsNothing,
+      );
+      expect(
+        find.text(LanguageCatalog.displayName(TranslateLanguage.chinese)),
+        findsOneWidget,
+      );
+      expect(service.deletedLanguages, contains(TranslateLanguage.english));
+
+      // Backend error on delete never leaks raw exception text
+      translator.throwOnDelete = true;
+      await tester.tap(find.byKey(const ValueKey('delete-model-zh')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('raw delete failure'), findsNothing);
+      expect(
+        find.text(LanguageCatalog.displayName(TranslateLanguage.chinese)),
+        findsOneWidget,
+      );
+
+      // Delete last model -> empty notice
+      translator.throwOnDelete = false;
+      await tester.tap(find.byKey(const ValueKey('delete-model-zh')));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无已下载模型'), findsOneWidget);
     });
   });
 }

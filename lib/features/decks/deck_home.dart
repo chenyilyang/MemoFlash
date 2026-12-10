@@ -10,6 +10,8 @@ import '../../data/models.dart';
 import '../../data/repositories.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/pressable.dart';
+import '../../translation/translation_service.dart';
+import '../../translation/translation_settings.dart';
 import '../review/review_page.dart';
 import '../settings/settings_page.dart';
 
@@ -717,11 +719,19 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
 /// alive in an IndexedStack, so without this the deck list would
 /// stay stale until an app restart.
 class DeckHomeLoader extends StatefulWidget {
-  const DeckHomeLoader(
-      {super.key, this.settingsStore, this.refreshSignal, this.onReviewClosed});
+  const DeckHomeLoader({
+    super.key,
+    this.settingsStore,
+    this.refreshSignal,
+    this.onReviewClosed,
+    this.translationSettingsStore,
+    this.translationService,
+  });
 
   final AudioSettingsStore? settingsStore;
   final Listenable? refreshSignal;
+  final TranslationSettingsStore? translationSettingsStore;
+  final TranslationService? translationService;
 
   /// Called once when a deck review route pushed from this loader
   /// pops (2026-11-03 fix). Production wires it to bump the
@@ -843,6 +853,8 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
                   mediaDirectory: data.mediaDirectory,
                   deckId: deck.id!,
                   settingsStore: widget.settingsStore,
+                  translationSettingsStore: widget.translationSettingsStore,
+                  translationService: widget.translationService,
                 ),
               ),
             );
@@ -921,12 +933,16 @@ class _DeckReviewOpener extends StatefulWidget {
     required this.mediaDirectory,
     required this.deckId,
     this.settingsStore,
+    this.translationSettingsStore,
+    this.translationService,
   });
 
   final String dbPath;
   final Directory mediaDirectory;
   final int deckId;
   final AudioSettingsStore? settingsStore;
+  final TranslationSettingsStore? translationSettingsStore;
+  final TranslationService? translationService;
 
   @override
   State<_DeckReviewOpener> createState() => _DeckReviewOpenerState();
@@ -952,6 +968,7 @@ class _DeckReviewOpenerState extends State<_DeckReviewOpener> {
       mediaDirectory: widget.mediaDirectory,
       deckId: widget.deckId,
       settingsStore: widget.settingsStore,
+      translationService: widget.translationService,
     ).then((session) {
       // Same load-window leak guard as ReviewSessionLoader: a
       // session arriving after dispose is closed immediately.
@@ -1003,6 +1020,9 @@ class _DeckReviewOpenerState extends State<_DeckReviewOpener> {
                         settingsStore: settingsStore,
                         missingCounts:
                             snapshot.data!.audioService.missingCounts,
+                        translationSettingsStore:
+                            widget.translationSettingsStore,
+                        translationService: widget.translationService,
                       ),
                     ),
                   ).then((_) {

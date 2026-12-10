@@ -44,6 +44,8 @@ dependencies:
   audioplayers: ^6.8.1
   sqlite3_flutter_libs: ^0.6.0+eol
   file_picker: ^13.3.0
+  google_mlkit_translation: ^1.0.3
+  google_mlkit_language_id: ^1.0.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

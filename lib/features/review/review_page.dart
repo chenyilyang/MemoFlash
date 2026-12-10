@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart' hide Card;
+import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
@@ -20,6 +21,11 @@ import '../../render/harmonization.dart';
 import '../../scheduling/fsrs6.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/pressable.dart';
+import '../../translation/sentence_sanitizer.dart';
+import '../../translation/source_language_resolver.dart';
+import '../../translation/translation_bridge_controller.dart';
+import '../../translation/translation_service.dart';
+import '../../translation/translation_settings.dart';
 
 /// One queue entry: a card with the note and template it renders
 /// through. Resolved once when the session opens, so rendering
@@ -144,19 +150,35 @@ class ReviewSession extends ChangeNotifier {
     Map<int, List<Revlog>>? revlogsByCard,
     this.collectionCrt,
     AudioService? audioService,
+    TranslationService? translationService,
   })  : _entries = List.of(entries),
         _mediaServer = mediaServer ?? LocalMediaServer(mediaStore),
         _config = config ?? const DeckConfig(),
-        _revlogsByCard = revlogsByCard ?? {} {
+        _revlogsByCard = revlogsByCard ?? {},
+        _translationService = translationService {
     this.audioService =
         audioService ?? AudioService(store: mediaStore);
+    if (translationService != null) {
+      _translationController = TranslationBridgeController(
+        translationService: translationService,
+        onPushScript: (js) => _onPushTranslationScript?.call(js),
+        onConfirmCellularDownload: (missingModels) {
+          final confirmer = _onConfirmCellularDownload;
+          if (confirmer == null) return Future<bool>.value(false);
+          return confirmer(missingModels);
+        },
+      );
+    }
     bridge = Bridge(
       onPlayAudio: (src) => this.audioService.playFile(src),
       onSubmitAnswer: (value) {
+        _translationController?.invalidate();
         _typedAnswer = value;
         _revealed = true;
         notifyListeners();
       },
+      onTranslateRegister: _translationController?.handleRegister,
+      onTranslateRequest: _translationController?.handleRequest,
     );
   }
 
@@ -169,6 +191,7 @@ class ReviewSession extends ChangeNotifier {
     required Directory mediaDirectory,
     required int deckId,
     AudioSettingsStore? settingsStore,
+    TranslationService? translationService,
   }) async {
     await Directory(File(dbPath).parent.path).create(recursive: true);
     final db = AnkiDatabase.openFile(dbPath);
@@ -178,6 +201,7 @@ class ReviewSession extends ChangeNotifier {
         mediaDirectory: mediaDirectory,
         deckId: deckId,
         settingsStore: settingsStore,
+        translationService: translationService,
       );
     } catch (e) {
       await db.close();
@@ -191,6 +215,7 @@ class ReviewSession extends ChangeNotifier {
     required String dbPath,
     required Directory mediaDirectory,
     AudioSettingsStore? settingsStore,
+    TranslationService? translationService,
   }) async {
     await Directory(File(dbPath).parent.path).create(recursive: true);
     final db = AnkiDatabase.openFile(dbPath);
@@ -206,6 +231,7 @@ class ReviewSession extends ChangeNotifier {
         mediaDirectory: mediaDirectory,
         deckId: deckId,
         settingsStore: settingsStore,
+        translationService: translationService,
       );
     } catch (e) {
       await db.close();
@@ -218,6 +244,7 @@ class ReviewSession extends ChangeNotifier {
     required Directory mediaDirectory,
     required int deckId,
     AudioSettingsStore? settingsStore,
+    TranslationService? translationService,
   }) async {
     await mediaDirectory.create(recursive: true);
     final deck = await DeckRepository(db).getById(deckId);
@@ -282,6 +309,7 @@ class ReviewSession extends ChangeNotifier {
         store: mediaStore,
         settingsStore: settingsStore,
       ),
+      translationService: translationService,
     );
     session._skippedCount = skipped;
     await session.start();
@@ -294,6 +322,75 @@ class ReviewSession extends ChangeNotifier {
   final LocalMediaServer _mediaServer;
   final DeckConfig _config;
   final Map<int, List<Revlog>> _revlogsByCard;
+  final TranslationService? _translationService;
+  TranslationBridgeController? _translationController;
+  void Function(String js)? _onPushTranslationScript;
+  CellularDownloadConfirmer? _onConfirmCellularDownload;
+
+  TranslationService? get translationService => _translationService;
+  TranslationBridgeController? get translationController =>
+      _translationController;
+
+  /// Sets or clears the UI confirmer used when translation downloads on a
+  /// cellular network.
+  void setCellularDownloadConfirmer(CellularDownloadConfirmer? confirmer) {
+    _onConfirmCellularDownload = confirmer;
+  }
+
+  /// Begins a card-side translation injection session and returns the
+  /// harmonization JS injection script, or null when translation is unavailable.
+  String? beginTranslationInjection({
+    required void Function(String js) onPushScript,
+  }) {
+    _onPushTranslationScript = onPushScript;
+    final controller = _translationController;
+    final entry = current;
+    if (controller == null || entry == null) return null;
+    final sampleText = SentenceSanitizer.sanitize(
+      _revealed ? renderAnswer() : renderQuestion(),
+      revealed: _revealed,
+      activeClozeOrd: entry.card.ord,
+    );
+    return controller.beginCardSide(
+      cardKey: '${entry.card.id ?? _index}-${_revealed ? 'a' : 'q'}',
+      context: CardLanguageContext(
+        deckName: deck.name,
+        noteTypeName: entry.noteType.name,
+        noteTags: entry.note.tagsList,
+        fieldNames: entry.noteType.fieldNames,
+      ),
+      revealed: _revealed,
+      activeClozeOrd: entry.card.ord,
+      sampleText: sampleText,
+    );
+  }
+
+  /// Checks asynchronously (including LangID when metadata is absent) whether
+  /// translation buttons may be injected for the current card side.
+  Future<bool> canInjectTranslationForCurrentCard() async {
+    final service = _translationService;
+    final entry = current;
+    if (service == null || entry == null) return false;
+    final sampleText = SentenceSanitizer.sanitize(
+      _revealed ? renderAnswer() : renderQuestion(),
+      revealed: _revealed,
+      activeClozeOrd: entry.card.ord,
+    );
+    return service.canInjectForCard(
+      context: CardLanguageContext(
+        deckName: deck.name,
+        noteTypeName: entry.noteType.name,
+        noteTags: entry.note.tagsList,
+        fieldNames: entry.noteType.fieldNames,
+      ),
+      sampleText: sampleText,
+    );
+  }
+
+  /// Invalidates the current card-side translation session.
+  void invalidateTranslationInjection() {
+    _translationController?.invalidate();
+  }
 
   /// Collection creation timestamp (epoch seconds, Anki `col.crt`)
   /// captured at import time — THE DECK'S OWN collection, via the
@@ -388,6 +485,8 @@ class ReviewSession extends ChangeNotifier {
   /// Ends the session: stops the server, disposes the audio
   /// backend, and closes the database.
   Future<void> close() async {
+    _translationController?.invalidate();
+    _onPushTranslationScript = null;
     await _mediaServer.stop();
     await audioService.dispose();
     await db.close();
@@ -545,6 +644,7 @@ class ReviewSession extends ChangeNotifier {
   /// (from the bridge's `submitAnswer` channel).
   void reveal({String? typedAnswer}) {
     if (isComplete) return;
+    _translationController?.invalidate();
     _typedAnswer = typedAnswer ?? _typedAnswer;
     _revealed = true;
     notifyListeners();
@@ -553,6 +653,7 @@ class ReviewSession extends ChangeNotifier {
 
   /// Records a bridge-submitted answer: reveals with it.
   void submitAnswer(String value) {
+    _translationController?.invalidate();
     _typedAnswer = value;
     _revealed = true;
     notifyListeners();
@@ -567,6 +668,7 @@ class ReviewSession extends ChangeNotifier {
   Future<void> grade(Rating rating) async {
     final entry = current;
     if (entry == null || _grading) return;
+    _translationController?.invalidate();
     _grading = true;
     notifyListeners();
     try {
@@ -743,6 +845,8 @@ class ReviewPage extends StatefulWidget {
 }
 
 class _ReviewPageState extends State<ReviewPage> {
+  Future<bool>? _pendingCellularConfirm;
+
   @override
   void initState() {
     super.initState();
@@ -755,6 +859,7 @@ class _ReviewPageState extends State<ReviewPage> {
     // running server the renderer falls back to store-resolved
     // URLs, so the page still renders.
     widget.session.addListener(_onSessionChanged);
+    widget.session.setCellularDownloadConfirmer(_confirmCellularDownload);
     // First card showing: autoplay its question-side sounds
     // (ruling R14). Sessions whose fixtures carry no sounds, or
     // whose word switch is off, no-op here.
@@ -768,13 +873,143 @@ class _ReviewPageState extends State<ReviewPage> {
       oldWidget.hostVisible?.removeListener(_onHostVisibleChanged);
       widget.hostVisible?.addListener(_onHostVisibleChanged);
     }
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.removeListener(_onSessionChanged);
+      oldWidget.session.setCellularDownloadConfirmer(null);
+      widget.session.addListener(_onSessionChanged);
+      widget.session.setCellularDownloadConfirmer(_confirmCellularDownload);
+    }
   }
 
   @override
   void dispose() {
     widget.hostVisible?.removeListener(_onHostVisibleChanged);
     widget.session.removeListener(_onSessionChanged);
+    widget.session.setCellularDownloadConfirmer(null);
     super.dispose();
+  }
+
+  Future<bool> _confirmCellularDownload(List<TranslateLanguage> missingModels) {
+    if (!mounted) return Future<bool>.value(false);
+    final existing = _pendingCellularConfirm;
+    if (existing != null) return existing;
+
+    final message = missingModels.length > 1
+        ? '当前为蜂窝网络，本次需下载 ${missingModels.length} 个离线翻译模型（单个约 30MB）。Wi-Fi 下下载不花流量，是否继续下载？'
+        : '当前为蜂窝网络，离线翻译模型约 30MB。Wi-Fi 下下载不花流量，是否继续下载？';
+
+    final future = showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: AppTheme.card,
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            border: Border.all(color: AppTheme.hairline),
+            boxShadow: AppTheme.raisedLg,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '使用蜂窝网络下载模型',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.ink900,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                message,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.55,
+                  color: AppTheme.ink700,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Pressable(
+                    onTap: () => Navigator.of(dialogContext).pop(false),
+                    builder: (context, pressed) => Transform.scale(
+                      scale: pressed ? 0.97 : 1.0,
+                      child: Container(
+                        key: const ValueKey('cellular-confirm-cancel'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surface,
+                          borderRadius:
+                              BorderRadius.circular(AppTheme.controlRadius),
+                          border: Border.all(color: AppTheme.hairline),
+                          boxShadow:
+                              pressed ? AppTheme.insetSm : AppTheme.raisedSm,
+                        ),
+                        child: const Text(
+                          '取消',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.ink700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Pressable(
+                    onTap: () => Navigator.of(dialogContext).pop(true),
+                    builder: (context, pressed) => Transform.scale(
+                      scale: pressed ? 0.97 : 1.0,
+                      child: Container(
+                        key: const ValueKey('cellular-confirm-ok'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          gradient: AppTheme.primaryButtonGradient,
+                          borderRadius:
+                              BorderRadius.circular(AppTheme.controlRadius),
+                          border:
+                              Border.all(color: AppTheme.primaryButtonBorder),
+                          boxShadow: pressed
+                              ? AppTheme.primaryPressedShadow
+                              : AppTheme.raisedSm,
+                        ),
+                        child: const Text(
+                          '继续下载',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.primaryButtonText,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    ).then((value) => value ?? false).whenComplete(() {
+      _pendingCellularConfirm = null;
+    });
+
+    _pendingCellularConfirm = future;
+    return future;
   }
 
   void _onHostVisibleChanged() {
@@ -976,6 +1211,10 @@ class _ReviewPageState extends State<ReviewPage> {
       html: html,
       bridge: session.bridge,
       baseUri: session.mediaBaseUri,
+      translationService: session.translationService,
+      beginTranslationInjection: session.beginTranslationInjection,
+      canInjectTranslation: session.canInjectTranslationForCurrentCard,
+      invalidateTranslationInjection: session.invalidateTranslationInjection,
     );
   }
 
@@ -1175,11 +1414,20 @@ class _WebViewHost extends StatefulWidget {
     required this.html,
     required this.bridge,
     required this.baseUri,
+    this.translationService,
+    this.beginTranslationInjection,
+    this.canInjectTranslation,
+    this.invalidateTranslationInjection,
   });
 
   final String html;
   final Bridge bridge;
   final Uri? baseUri;
+  final TranslationService? translationService;
+  final String? Function({required void Function(String js) onPushScript})?
+      beginTranslationInjection;
+  final Future<bool> Function()? canInjectTranslation;
+  final VoidCallback? invalidateTranslationInjection;
 
   @override
   State<_WebViewHost> createState() => _WebViewHostState();
@@ -1195,6 +1443,9 @@ class _WebViewHostState extends State<_WebViewHost> {
   @override
   void initState() {
     super.initState();
+    widget.translationService?.settingsStore
+        .addListener(_onTargetLanguageChanged);
+    widget.translationService?.addListener(_onTranslationServiceChanged);
     // Platform-branch autoplay configuration (brief Step 3; NOT a
     // 1:1 flag mapping — see the class doc):
     // - iOS: creation params with an empty
@@ -1213,6 +1464,11 @@ class _WebViewHostState extends State<_WebViewHost> {
       final controller =
           WebViewController.fromPlatformCreationParams(params)
             ..setJavaScriptMode(JavaScriptMode.unrestricted)
+            ..setNavigationDelegate(
+              NavigationDelegate(
+                onPageFinished: (_) => unawaited(_injectTranslation()),
+              ),
+            )
             ..addJavaScriptChannel(
               'MemoBridgeChannel',
               onMessageReceived: (message) async {
@@ -1243,10 +1499,64 @@ class _WebViewHostState extends State<_WebViewHost> {
   @override
   void didUpdateWidget(_WebViewHost oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.translationService != widget.translationService) {
+      oldWidget.translationService?.settingsStore
+          .removeListener(_onTargetLanguageChanged);
+      oldWidget.translationService?.removeListener(_onTranslationServiceChanged);
+      widget.translationService?.settingsStore
+          .addListener(_onTargetLanguageChanged);
+      widget.translationService?.addListener(_onTranslationServiceChanged);
+    }
     if (oldWidget.html != widget.html ||
         oldWidget.baseUri != widget.baseUri) {
       _load();
     }
+  }
+
+  @override
+  void dispose() {
+    widget.translationService?.settingsStore
+        .removeListener(_onTargetLanguageChanged);
+    widget.translationService?.removeListener(_onTranslationServiceChanged);
+    super.dispose();
+  }
+
+  void _onTargetLanguageChanged() {
+    if (!mounted) return;
+    unawaited(_injectTranslation());
+  }
+
+  void _onTranslationServiceChanged() {
+    if (!mounted) return;
+    unawaited(_injectTranslation());
+  }
+
+  Future<void> _injectTranslation() async {
+    final service = widget.translationService;
+    if (service == null || !mounted || _controller == null) return;
+    final available = await service.ensureAvailabilityChecked();
+    final canInject = available &&
+        await (widget.canInjectTranslation?.call() ?? Future<bool>.value(true));
+    if (!mounted || _controller == null) return;
+    if (!canInject) {
+      widget.invalidateTranslationInjection?.call();
+      _runJsSafely(Harmonization.cleanupTranslationScript());
+      return;
+    }
+    final script = widget.beginTranslationInjection?.call(
+      onPushScript: _runJsSafely,
+    );
+    if (script != null && mounted) {
+      _runJsSafely(script);
+    } else if (mounted) {
+      _runJsSafely(Harmonization.cleanupTranslationScript());
+    }
+  }
+
+  void _runJsSafely(String js) {
+    final controller = _controller;
+    if (controller == null || !mounted) return;
+    unawaited(controller.runJavaScript(js).catchError((Object _) {}));
   }
 
   void _load() {
@@ -1317,6 +1627,8 @@ class ReviewSessionLoader extends StatefulWidget {
     this.showAppBar = true,
     this.refreshSignal,
     this.hostVisible,
+    this.translationSettingsStore,
+    this.translationService,
   });
 
   final Widget Function(BuildContext context, String html, Bridge bridge)?
@@ -1340,6 +1652,9 @@ class ReviewSessionLoader extends StatefulWidget {
   /// tab shell (W1) drives it, and the audio-settings push below
   /// (W2) toggles it. Null means always visible.
   final ValueNotifier<bool>? hostVisible;
+
+  final TranslationSettingsStore? translationSettingsStore;
+  final TranslationService? translationService;
 
   @override
   State<ReviewSessionLoader> createState() => _ReviewSessionLoaderState();
@@ -1390,6 +1705,7 @@ class _ReviewSessionLoaderState extends State<ReviewSessionLoader> {
       dbPath: '${base.path}/collection.db',
       mediaDirectory: Directory('${base.path}/media'),
       settingsStore: widget.settingsStore,
+      translationService: widget.translationService,
     );
   }
 
@@ -1438,6 +1754,9 @@ class _ReviewSessionLoaderState extends State<ReviewSessionLoader> {
                       builder: (_) => SettingsPage(
                         settingsStore: settingsStore,
                         missingCounts: session.audioService.missingCounts,
+                        translationSettingsStore:
+                            widget.translationSettingsStore,
+                        translationService: widget.translationService,
                       ),
                     ),
                   ).then((_) {

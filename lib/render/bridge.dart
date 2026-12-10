@@ -54,7 +54,13 @@ class WebViewConfig {
 /// script error can never crash the review session from this side.
 /// A handler that throws is likewise converted to an error reply.
 class Bridge {
-  Bridge({this.onPlayAudio, this.onSubmitAnswer, this.onGradeState});
+  Bridge({
+    this.onPlayAudio,
+    this.onSubmitAnswer,
+    this.onGradeState,
+    this.onTranslateRegister,
+    this.onTranslateRequest,
+  });
 
   /// iOS (WKWebView) configuration.
   static const WebViewConfig iosConfig = WebViewConfig(
@@ -75,6 +81,15 @@ class Bridge {
 
   /// Called for `gradeState` messages when wired (Task 7).
   final FutureOr<void> Function(String grade)? onGradeState;
+
+  /// Called when the harmonization translation injector registers
+  /// whitelisted sentences for the current card side.
+  final FutureOr<Map<String, Object?>> Function(Map<String, Object?> message)?
+      onTranslateRegister;
+
+  /// Called when the user taps an injected sentence translation button.
+  final FutureOr<Map<String, Object?>> Function(Map<String, Object?> message)?
+      onTranslateRequest;
 
   /// Last answer received via `submitAnswer`, if any.
   String? lastSubmittedAnswer;
@@ -111,6 +126,18 @@ class Bridge {
           lastGradeState = grade;
           await onGradeState?.call(grade);
           return {'status': 'ok'};
+        case 'translateRegister':
+          final handler = onTranslateRegister;
+          if (handler == null) {
+            return _error('translateRegister is not enabled');
+          }
+          return await handler(message);
+        case 'translateRequest':
+          final handler = onTranslateRequest;
+          if (handler == null) {
+            return _error('translateRequest is not enabled');
+          }
+          return await handler(message);
         default:
           return _error('unknown message type: ${message['type']}');
       }

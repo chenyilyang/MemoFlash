@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter/material.dart' hide Card;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 import 'package:memojourney/audio/audio_service.dart';
 import 'package:memojourney/data/anki_database.dart';
 import 'package:memojourney/data/models.dart';
@@ -17,6 +18,11 @@ import 'package:memojourney/render/bridge.dart';
 import 'package:memojourney/scheduling/fsrs6.dart';
 import 'package:memojourney/theme/app_theme.dart';
 import 'package:memojourney/theme/pressable.dart';
+import 'package:memojourney/translation/network_status.dart';
+import 'package:memojourney/translation/translation_backend.dart';
+import 'package:memojourney/translation/translation_cache.dart';
+import 'package:memojourney/translation/translation_service.dart';
+import 'package:memojourney/translation/translation_settings.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -1377,6 +1383,384 @@ void main() {
       );
     });
   });
+
+  group('Card translation integration', () {
+    testWidgets('injects via coordination layer when available, validates bridge whitelist, invalidates on reveal/grade, and has no native bottom translate button', (tester) async {
+      final translator = _FakeReviewTranslator();
+      final langId = _FakeReviewLangId();
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await translationService.ensureAvailabilityChecked();
+
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final note = Note(id: 1, mid: 1, flds: 'Hello world.\x1f你好世界。');
+      await NoteRepository(db).insert(note);
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await CardRepository(db).insert(refCard());
+
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'English Deck'),
+        entries: [
+          ReviewEntry(card: refCard(), note: note, noteType: plainNoteType()),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+
+      final pushed = <String>[];
+      final script = session.beginTranslationInjection(onPushScript: pushed.add);
+      expect(script, isNotNull);
+      final token = session.translationController!.activeToken!;
+      expect(script, contains(token));
+
+      // Rejects unregistered sid
+      final badSid = await session.bridge.request({
+        'type': 'translateRequest',
+        'token': token,
+        'sid': 's0',
+        'text': 'Hello world.',
+      });
+      expect(badSid['status'], 'error');
+
+      // Registers and translates whitelisted sentence
+      await session.bridge.request({
+        'type': 'translateRegister',
+        'token': token,
+        'items': [
+          {'sid': 's0', 'text': 'Hello world.'},
+        ],
+      });
+      final okReply = await session.bridge.request({
+        'type': 'translateRequest',
+        'token': token,
+        'sid': 's0',
+        'text': 'Hello world.',
+      });
+      expect(okReply['status'], 'ok');
+      expect(pushed.last, contains('[zh] Hello world.'));
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+      );
+      await tester.pumpAndSettle();
+      // No native bottom translate button
+      expect(find.text('翻译'), findsNothing);
+
+      // Reveal invalidates previous card-side token
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      final staleAfterReveal = await session.bridge.request({
+        'type': 'translateRequest',
+        'token': token,
+        'sid': 's0',
+        'text': 'Hello world.',
+      });
+      expect(staleAfterReveal['status'], 'error');
+
+      // Grading FSRS-6 + revlog still works normally
+      await tester.tap(find.text('良好'));
+      await tester.pumpAndSettle();
+      final logs = await RevlogRepository(db).getByCard(1);
+      expect(logs, hasLength(1));
+      expect(logs.single.ease, Rating.good.value);
+    });
+
+    test('unavailable translation returns null injection script and does not block review', () async {
+      final translator = _FakeReviewTranslator()..available = false;
+      final langId = _FakeReviewLangId()..available = false;
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await translationService.ensureAvailabilityChecked();
+
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      await NoteRepository(db).insert(testNote());
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await CardRepository(db).insert(refCard());
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(
+            card: refCard(),
+            note: testNote(),
+            noteType: plainNoteType(),
+          ),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+
+      expect(session.beginTranslationInjection(onPushScript: (_) {}), isNull);
+      session.reveal();
+      await session.grade(Rating.good);
+      expect(session.isComplete, isTrue);
+    });
+
+    testWidgets('cellular network shows 30MB confirmation dialog before downloading and cancel does not block review', (tester) async {
+      final translator = _FakeReviewTranslator()
+        ..downloaded.remove(TranslateLanguage.english);
+      final langId = _FakeReviewLangId();
+      final network = _FakeReviewNetwork(NetworkConnectionType.cellular);
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+        networkStatusProvider: network,
+      );
+      await translationService.ensureAvailabilityChecked();
+
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final note = Note(id: 1, mid: 1, flds: 'Hello world.\x1f你好世界');
+      await NoteRepository(db).insert(note);
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await CardRepository(db).insert(refCard());
+
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'English Deck'),
+        entries: [
+          ReviewEntry(card: refCard(), note: note, noteType: plainNoteType()),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+
+      final pushed = <String>[];
+      final script = session.beginTranslationInjection(onPushScript: pushed.add);
+      expect(script, isNotNull);
+      final token = session.translationController!.activeToken!;
+      await session.bridge.request({
+        'type': 'translateRegister',
+        'token': token,
+        'items': [
+          {'sid': 's0', 'text': 'Hello world.'},
+        ],
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+      );
+      await tester.pumpAndSettle();
+
+      // Trigger translation request while on cellular network.
+      final cancelFuture = session.bridge.request({
+        'type': 'translateRequest',
+        'token': token,
+        'sid': 's0',
+        'text': 'Hello world.',
+      });
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('30MB'), findsOneWidget);
+      expect(find.textContaining('Wi-Fi'), findsOneWidget);
+      expect(find.textContaining('不花流量'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('cellular-confirm-cancel')));
+      await tester.pumpAndSettle();
+      final cancelReply = await cancelFuture;
+      expect(cancelReply['status'], 'ok');
+      expect(translator.downloadCalls, isEmpty);
+      expect(pushed.last, contains('"status":"cancelled"'));
+      expect(pushed.last, isNot(contains('"status":"error"')));
+
+      // Confirm on second tap -> downloads with isWifiRequired: false and translates.
+      final okFuture = session.bridge.request({
+        'type': 'translateRequest',
+        'token': token,
+        'sid': 's0',
+        'text': 'Hello world.',
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('cellular-confirm-ok')));
+      await tester.pumpAndSettle();
+      final okReply = await okFuture;
+      expect(okReply['status'], 'ok');
+      expect(translator.downloadCalls, [(TranslateLanguage.english, false)]);
+      expect(pushed.last, contains('[zh] Hello world.'));
+
+      // Normal review flow remains unblocked.
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('良好'));
+      await tester.pumpAndSettle();
+      expect(session.isComplete, isTrue);
+    });
+
+    test('deleting a language model hides translation button via capability detection without blocking review', () async {
+      final translator = _FakeReviewTranslator()
+        ..downloaded.add(TranslateLanguage.french);
+      final langId = _FakeReviewLangId();
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: translator,
+        languageIdBackend: langId,
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await translationService.ensureAvailabilityChecked();
+
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final enNote = Note(
+        id: 1,
+        mid: 1,
+        tags: 'lang:en',
+        flds: 'Hello world.\x1f你好',
+      );
+      final frNote = Note(id: 2, mid: 1, flds: 'Bonjour le monde.\x1f你好');
+      await NoteRepository(db).insert(enNote);
+      await NoteRepository(db).insert(frNote);
+      await NoteTypeRepository(db).insert(plainNoteType());
+      const card1 = Card(
+        id: 1,
+        nid: 1,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      const card2 = Card(
+        id: 2,
+        nid: 2,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      await CardRepository(db).insert(card1);
+      await CardRepository(db).insert(card2);
+
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Mixed Deck'),
+        entries: [
+          ReviewEntry(card: card1, note: enNote, noteType: plainNoteType()),
+          ReviewEntry(card: card2, note: frNote, noteType: plainNoteType()),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+
+      // Delete English model: English card capability becomes false and injection returns null.
+      await translationService.deleteDownloadedModel(TranslateLanguage.english);
+      expect(await session.canInjectTranslationForCurrentCard(), isFalse);
+      expect(session.beginTranslationInjection(onPushScript: (_) {}), isNull);
+
+      // Normal review advances to the French card, which is still injectable.
+      session.reveal();
+      await session.grade(Rating.good);
+
+      langId.candidates = const [
+        LanguageCandidate(languageTag: 'fr', confidence: 0.95),
+      ];
+      expect(await session.canInjectTranslationForCurrentCard(), isTrue);
+
+      // Deleting French model hides it for the French card as well.
+      await translationService.deleteDownloadedModel(TranslateLanguage.french);
+      expect(await session.canInjectTranslationForCurrentCard(), isFalse);
+    });
+  });
+}
+
+class _FakeReviewNetwork implements NetworkStatusProvider {
+  _FakeReviewNetwork(this.type);
+  NetworkConnectionType type;
+
+  @override
+  Future<NetworkConnectionType> currentConnectionType() async => type;
+}
+
+class _FakeReviewTranslator implements TranslationEngineBackend {
+  bool available = true;
+  final List<(TranslateLanguage, bool)> downloadCalls =
+      <(TranslateLanguage, bool)>[];
+  final Set<TranslateLanguage> downloaded = {
+    TranslateLanguage.english,
+    TranslateLanguage.chinese,
+  };
+
+  @override
+  Future<bool> checkAvailability() async => available;
+
+  @override
+  Future<bool> isModelDownloaded(TranslateLanguage language) async =>
+      downloaded.contains(language);
+
+  @override
+  Future<bool> downloadModel(
+    TranslateLanguage language, {
+    bool isWifiRequired = true,
+  }) async {
+    downloadCalls.add((language, isWifiRequired));
+    downloaded.add(language);
+    return true;
+  }
+
+  @override
+  Future<bool> deleteModel(TranslateLanguage language) async {
+    downloaded.remove(language);
+    return true;
+  }
+
+  @override
+  Future<String> translate({
+    required String text,
+    required TranslateLanguage source,
+    required TranslateLanguage target,
+  }) async =>
+      '[${target.bcpCode}] $text';
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeReviewLangId implements LanguageIdBackend {
+  bool available = true;
+  List<LanguageCandidate> candidates = const [
+    LanguageCandidate(languageTag: 'en', confidence: 0.95),
+  ];
+
+  @override
+  Future<bool> checkAvailability() async => available;
+
+  @override
+  Future<List<LanguageCandidate>> identifyPossibleLanguages(String text) async =>
+      candidates;
+
+  @override
+  Future<void> dispose() async {}
 }
 
 /// Builds a minimal .apkg in [dir]: one Basic model (one

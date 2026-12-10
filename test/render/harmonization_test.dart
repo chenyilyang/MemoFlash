@@ -225,4 +225,64 @@ void main() {
     expect(block.contains('#1b6e66'), isFalse);
     expect(block.contains('#c8ddd2'), isFalse);
   });
+
+  test('translation tokens use Draft E palette without gradients or !important display', () {
+    final block = _harmonizationBlock(
+      Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
+    );
+    final btn = _rule(block, '.memo-translate-btn{');
+    expect(btn, contains('background:#eaeff4!important'));
+    expect(btn, contains('color:#353942!important'));
+    expect(btn, contains('border-radius:999px!important'));
+    expect(btn.contains('display:'), isFalse);
+
+    final activeBtn = _rule(block, '.memo-translate-btn[data-state="active"]{');
+    expect(activeBtn, contains('background:#1b1e24!important'));
+    expect(activeBtn, contains('color:#f7f9fc!important'));
+
+    final box = _rule(block, '.memo-translation{');
+    expect(box, contains('background:#e7ebf0!important'));
+    expect(box, contains('color:#181a20!important'));
+    expect(box, contains('border-radius:14px!important'));
+    expect(box.contains('display:'), isFalse);
+  });
+
+  test('translationInjectionScript is idempotent, sibling-only, excludes controls, and uses textContent', () {
+    final script = Harmonization.translationInjectionScript(
+      token: 'tok-abc',
+      localeHint: 'en',
+    );
+    expect(script, contains('window.__mjTranslate'));
+    expect(script, contains('tok-abc'));
+    expect(script, contains('Intl.Segmenter'));
+    expect(script, contains('MutationObserver'));
+    expect(script, contains('data-mj-translate-owned'));
+    expect(script, contains('memo-translate-btn'));
+    expect(script, contains('memo-translation'));
+    expect(script, contains('memo-sound'));
+    expect(script, contains('memo-type'));
+    expect(script, contains('textContent'));
+    expect(script, contains("st==='cancelled'"));
+    expect(script.contains('innerHTML'), isFalse);
+    expect(script.contains('eval('), isFalse);
+  });
+
+  test('cleanupTranslationScript invokes __mjTranslate.cleanup safely', () {
+    expect(
+      Harmonization.cleanupTranslationScript(),
+      'window.__mjTranslate&&window.__mjTranslate.cleanup();',
+    );
+  });
+
+  test('applyTranslationPayloadScript safely serializes payload for __mjTranslate.apply', () {
+    final js = Harmonization.applyTranslationPayloadScript({
+      'token': 'tok-1',
+      'status': 'translated',
+      'sid': 's0',
+      'translatedText': '你好 <script>alert(1)</script>',
+    });
+    expect(js, startsWith('window.__mjTranslate&&window.__mjTranslate.apply('));
+    expect(js, contains('"sid":"s0"'));
+    expect(js, isNot(contains('innerHTML')));
+  });
 }

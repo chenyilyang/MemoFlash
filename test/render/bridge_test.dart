@@ -174,4 +174,47 @@ void main() {
     await bridge.request({'type': 'gradeState', 'grade': 'good'});
     expect(bridge.lastGradeState, 'good');
   });
+
+  test('bridge routes translateRegister and translateRequest when wired', () async {
+    Map<String, Object?>? registered;
+    Map<String, Object?>? requested;
+    final bridge = Bridge(
+      onTranslateRegister: (msg) async {
+        registered = msg;
+        return {'status': 'ok'};
+      },
+      onTranslateRequest: (msg) async {
+        requested = msg;
+        return {'status': 'ok'};
+      },
+    );
+
+    final regReply = await bridge.request({
+      'type': 'translateRegister',
+      'token': 't1',
+      'items': [
+        {'sid': 's0', 'text': 'Hello.'},
+      ],
+    });
+    expect(regReply['status'], 'ok');
+    expect(registered?['token'], 't1');
+
+    final reqReply = await bridge.request({
+      'type': 'translateRequest',
+      'token': 't1',
+      'sid': 's0',
+      'text': 'Hello.',
+    });
+    expect(reqReply['status'], 'ok');
+    expect(requested?['sid'], 's0');
+  });
+
+  test('bridge rejects translate requests cleanly when unwired', () async {
+    final reply = await Bridge().request({
+      'type': 'translateRequest',
+      'token': 't1',
+      'sid': 's0',
+    });
+    expect(reply['status'], 'error');
+  });
 }

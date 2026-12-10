@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'audio/audio_service.dart';
 import 'features/decks/deck_home.dart';
@@ -8,6 +11,10 @@ import 'features/settings/settings_page.dart';
 import 'features/stats/stats_page.dart';
 import 'theme/app_shell.dart';
 import 'theme/app_theme.dart';
+import 'translation/translation_backend.dart';
+import 'translation/translation_cache.dart';
+import 'translation/translation_service.dart';
+import 'translation/translation_settings.dart';
 
 void main() {
   runApp(MemoJourneyApp());
@@ -19,6 +26,28 @@ class MemoJourneyApp extends StatelessWidget {
   /// The one live audio-settings store, shared by the 复习 tab's
   /// sessions and the 我的 tab's settings page.
   final AudioSettingsStore audioSettings = AudioSettingsStore();
+
+  /// Shared on-device translation settings store.
+  late final TranslationSettingsStore translationSettings =
+      TranslationSettingsStore(
+    storageFileProvider: () async {
+      final dir = await getApplicationDocumentsDirectory();
+      return File('${dir.path}/memojourney/translation_settings.json');
+    },
+  );
+
+  /// Shared on-device translation service (ML Kit + SQLite cache).
+  late final TranslationService translationService = TranslationService(
+    settingsStore: translationSettings,
+    translatorBackend: MlKitTranslationBackend(),
+    languageIdBackend: MlKitLanguageIdBackend(),
+    cacheOpener: () async {
+      final dir = await getApplicationDocumentsDirectory();
+      return SqliteTranslationCache.open(
+        '${dir.path}/memojourney/translation_cache.db',
+      );
+    },
+  );
 
   /// Shared store-change signal (Task 11): the import page
   /// notifies it on a successful import, and the deck-home and
@@ -50,25 +79,35 @@ class MemoJourneyApp extends StatelessWidget {
           DeckHomeLoader(
             settingsStore: audioSettings,
             refreshSignal: storeVersion,
+            translationSettingsStore: translationSettings,
+            translationService: translationService,
             // Review-pop refresh (2026-11-03 fix): bumping the
             // shared version reloads this loader and the review
             // tab through their existing refreshSignal listeners.
-            onReviewClosed: () { storeVersion.value++; },
+            onReviewClosed: () {
+              storeVersion.value++;
+            },
           ),
           ReviewSessionLoader(
             settingsStore: audioSettings,
             showAppBar: false,
             refreshSignal: storeVersion,
             hostVisible: reviewHostVisible,
+            translationSettingsStore: translationSettings,
+            translationService: translationService,
           ),
           StatsPageLoader(refreshSignal: storeVersion),
           ImportPage(
             pickFile: pickApkgFile,
-            onImported: () { storeVersion.value++; },
+            onImported: () {
+              storeVersion.value++;
+            },
           ),
           SettingsPage(
             settingsStore: audioSettings,
             showAppBar: false,
+            translationSettingsStore: translationSettings,
+            translationService: translationService,
           ),
         ],
       ),
