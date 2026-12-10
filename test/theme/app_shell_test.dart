@@ -128,6 +128,7 @@ void main() {
 
     var foundRaisedIconBase = false;
     BorderRadiusGeometry? activeIconBorderRadius;
+    BoxConstraints? activeIconConstraints;
     tester.element(activeIconFinder).visitAncestorElements((element) {
       final widget = element.widget;
       if (widget is NavigationBar) {
@@ -137,15 +138,17 @@ void main() {
         foundRaisedIconBase = true;
         activeIconBorderRadius =
             (widget.decoration as BoxDecoration).borderRadius;
+        activeIconConstraints = widget.constraints;
         return false;
       }
       return true;
     });
     expect(foundRaisedIconBase, isTrue);
-    // The raised base is a true ellipse matching its shadow's
-    // silhouette (36x30 box, radii 18x15), not a rounded rect.
-    expect(activeIconBorderRadius,
-        BorderRadius.all(Radius.elliptical(18.0, 15.0)));
+    // The raised base is a capsule (stadium): 56x32 with fully
+    // rounded ends, matching the capsule silhouette its shadow draws.
+    expect(activeIconBorderRadius, BorderRadius.circular(16.0));
+    expect(activeIconConstraints?.maxWidth, 56.0);
+    expect(activeIconConstraints?.maxHeight, 32.0);
   });
 
   testWidgets('no deep-teal residue in the shell widget tree', (tester) async {

@@ -99,16 +99,16 @@ class _AppShellState extends State<AppShell> {
               NavigationDestination(
                 icon: i == _index
                     ? Container(
-                        width: 36.0,
-                        height: 30.0,
+                        width: 56.0,
+                        height: 32.0,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          // True ellipse (radii = half the 36x30 box) so
-                          // the raised base matches the elliptical
-                          // silhouette of its own neumorphic shadow;
-                          // a plain rounded rect reads circular against it.
-                          borderRadius:
-                              BorderRadius.all(Radius.elliptical(18.0, 15.0)),
+                          // Capsule (stadium) base: fully rounded ends
+                          // so the button reads as the same horizontal
+                          // capsule its neumorphic shadow already draws;
+                          // a 36-wide ellipse was barely distinguishable
+                          // from the old rounded rect.
+                          borderRadius: BorderRadius.circular(16.0),
                           gradient: const LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
