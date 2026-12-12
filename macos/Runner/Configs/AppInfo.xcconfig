@@ -8,7 +8,7 @@
 PRODUCT_NAME = memojourney
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.example.memojourney
+PRODUCT_BUNDLE_IDENTIFIER = com.sumy.memojourney
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 com.example. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 com.sumy. All rights reserved.
