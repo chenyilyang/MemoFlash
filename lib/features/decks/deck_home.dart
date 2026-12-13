@@ -8,12 +8,24 @@ import '../../audio/audio_service.dart';
 import '../../data/anki_database.dart';
 import '../../data/models.dart';
 import '../../data/repositories.dart';
+import '../../theme/app_progress_bar.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/pressable.dart';
 import '../../translation/translation_service.dart';
 import '../../translation/translation_settings.dart';
 import '../review/review_page.dart';
 import '../settings/settings_page.dart';
+import '../stats/stats.dart';
+
+/// Local-time greeting for the deck home eyebrow.
+String greetingForTime(DateTime now) {
+  final hour = now.hour;
+  if (hour >= 5 && hour <= 10) return '早上好';
+  if (hour >= 11 && hour <= 12) return '中午好';
+  if (hour >= 13 && hour <= 17) return '下午好';
+  if (hour >= 18 && hour <= 22) return '晚上好';
+  return '夜深了';
+}
 
 /// Per-deck review progress, computed from the deck's cards.
 ///
@@ -32,7 +44,8 @@ class DeckProgress {
     required this.total,
     required this.due,
     this.newCount = 0,
-  });
+    int? reviewDue,
+  }) : reviewDue = reviewDue ?? (due > newCount ? due - newCount : 0);
 
   factory DeckProgress.summarize(
     Deck deck,
@@ -42,15 +55,22 @@ class DeckProgress {
   ) {
     var due = 0;
     var newCount = 0;
+    var reviewDue = 0;
     for (final card in cards) {
-      if (card.type == 0) newCount++;
-      if (isCardDue(card, todayAnkiDay, nowSeconds)) due++;
+      final isDue = isCardDue(card, todayAnkiDay, nowSeconds);
+      if (card.type == 0) {
+        newCount++;
+      } else if (isDue) {
+        reviewDue++;
+      }
+      if (isDue) due++;
     }
     return DeckProgress(
       deck: deck,
       total: cards.length,
       due: due,
       newCount: newCount,
+      reviewDue: reviewDue,
     );
   }
 
@@ -58,6 +78,9 @@ class DeckProgress {
   final int total;
   final int due;
   final int newCount;
+
+  /// Due cards excluding new cards (type != 0).
+  final int reviewDue;
 
   /// Fraction of the deck already done: 0 for an empty deck.
   double get progress => total == 0 ? 0.0 : (total - due) / total;
@@ -149,6 +172,8 @@ class DeckHome extends StatelessWidget {
     this.onCreateDeck,
     this.queueReviewed,
     this.queueTotal,
+    this.reviewedToday = 0,
+    this.now,
   });
 
   final List<DeckProgress> decks;
@@ -156,10 +181,12 @@ class DeckHome extends StatelessWidget {
   final VoidCallback? onCreateDeck;
 
   /// Today's queue, when known explicitly (tests / future loader
-  /// data). Null derives the track from [decks].
+  /// data). Null derives the track from [reviewedToday] and due counts.
   /// Test seam only; production callers leave both null.
   final int? queueReviewed;
   final int? queueTotal;
+  final int reviewedToday;
+  final DateTime? now;
 
   @override
   Widget build(BuildContext context) {
@@ -175,39 +202,39 @@ class DeckHome extends StatelessWidget {
       return const Center(child: Text('暂无牌组，请先导入'));
     }
     final tree = buildDeckTree(visible);
-    var totalCards = 0;
-    var totalDue = 0;
+    var totalReviewDue = 0;
     var totalNew = 0;
     for (final d in visible) {
-      totalCards += d.total;
-      totalDue += d.due;
+      totalReviewDue += d.reviewDue;
       totalNew += d.newCount;
     }
+    final heroDue = totalReviewDue + totalNew;
     // Queue track: explicit values win; otherwise derived from
-    // the decks (reviewed = total − due).
-    final reviewed = queueReviewed ?? (totalCards - totalDue);
-    final queueSize = queueTotal ?? totalCards;
+    // today's completed reviews and remaining due+new.
+    final reviewed = queueReviewed ?? reviewedToday;
+    final queueSize = queueTotal ?? (reviewedToday + heroDue);
     Deck? startReviewDeck;
-    if (totalDue > 0) {
-      final dueDecks = visible.where((d) => d.due > 0);
+    if (heroDue > 0) {
+      final dueDecks = visible.where((d) => (d.reviewDue + d.newCount) > 0);
       startReviewDeck =
           dueDecks.isNotEmpty ? dueDecks.first.deck : visible.first.deck;
     }
     final startDeck = startReviewDeck;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
       children: [
         _GreetingHeader(
-          due: totalDue,
+          due: heroDue,
+          now: now ?? DateTime.now(),
           onStartReview:
               startDeck == null ? null : () => onOpenDeck?.call(startDeck),
         ),
         const SizedBox(height: 14),
         _CountTiles(
-          due: totalDue,
+          due: totalReviewDue,
           newCount: totalNew,
-          deckCount: visible.length,
-          done: totalCards - totalDue,
+          deckCount: tree.length,
+          done: reviewedToday,
         ),
         const SizedBox(height: 14),
         _QueueTrack(reviewed: reviewed, total: queueSize),
@@ -219,23 +246,23 @@ class DeckHome extends StatelessWidget {
             child: Container(
               width: double.infinity,
               padding:
-                  const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                  const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
               decoration: BoxDecoration(
-                gradient: AppTheme.primaryButtonGradient,
-                border: Border.all(color: AppTheme.primaryButtonBorder),
+                color: pressed ? AppTheme.borderSubtle : Colors.transparent,
+                border: Border.all(
+                  color: AppTheme.outlineButtonBorder,
+                  width: 1.25,
+                ),
                 borderRadius:
                     BorderRadius.circular(AppTheme.controlRadius),
-                boxShadow: pressed
-                    ? AppTheme.primaryPressedShadow
-                    : AppTheme.raisedSm,
               ),
               child: const Text(
                 '新建牌组',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: AppTheme.primaryButtonText,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
+                  color: AppTheme.ink900,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ),
@@ -249,17 +276,21 @@ class DeckHome extends StatelessWidget {
   }
 }
 
-/// Greeting header (Task R2 / Draft E hero card): eyebrow '早上好',
+/// Greeting header (Task R2 / Draft E hero card): local-time eyebrow,
 /// 36px w900 due headline, date line, and primary pill CTA when due > 0.
 class _GreetingHeader extends StatelessWidget {
-  const _GreetingHeader({required this.due, this.onStartReview});
+  const _GreetingHeader({
+    required this.due,
+    required this.now,
+    this.onStartReview,
+  });
 
   final int due;
+  final DateTime now;
   final VoidCallback? onStartReview;
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
     const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
     return Container(
       padding: const EdgeInsets.all(AppTheme.cardPadding),
@@ -272,9 +303,9 @@ class _GreetingHeader extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            '早上好',
-            style: TextStyle(
+          Text(
+            greetingForTime(now),
+            style: const TextStyle(
               fontSize: 11.5,
               fontWeight: FontWeight.w700,
               color: AppTheme.ink500,
@@ -305,11 +336,10 @@ class _GreetingHeader extends StatelessWidget {
                   decoration: BoxDecoration(
                     gradient: AppTheme.primaryButtonGradient,
                     border: Border.all(color: AppTheme.primaryButtonBorder),
-                    borderRadius:
-                        BorderRadius.circular(AppTheme.controlRadius),
+                    borderRadius: BorderRadius.circular(20),
                     boxShadow: pressed
                         ? AppTheme.primaryPressedShadow
-                        : AppTheme.raisedSm,
+                        : AppTheme.primaryButtonShadow,
                   ),
                   child: const Text(
                     '开始复习',
@@ -329,8 +359,8 @@ class _GreetingHeader extends StatelessWidget {
   }
 }
 
-/// 2×2 count tiles (Task R2): regular-weight tabular figures, no
-/// deltas, no icon circles, tonal panel fill.
+/// 2×2 count tiles (Task R2 / Draft E): regular-weight tabular figures,
+/// compact height, raised neumorphic surface matching the hero card.
 class _CountTiles extends StatelessWidget {
   const _CountTiles({
     required this.due,
@@ -351,15 +381,15 @@ class _CountTiles extends StatelessWidget {
         Row(
           children: [
             Expanded(child: _tile('待复习', due)),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             Expanded(child: _tile('新卡', newCount)),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         Row(
           children: [
             Expanded(child: _tile('牌组', deckCount)),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             Expanded(child: _tile('已完成', done)),
           ],
         ),
@@ -369,30 +399,39 @@ class _CountTiles extends StatelessWidget {
 
   Widget _tile(String label, int value) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
       decoration: BoxDecoration(
-        color: AppTheme.surface,
+        color: AppTheme.card,
         borderRadius: BorderRadius.circular(AppTheme.panelRadius),
-        boxShadow: AppTheme.insetSm,
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: AppTheme.raisedSm,
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             '$value',
-            style: AppTheme.tabularFigure(fontSize: 24)
-                .copyWith(color: AppTheme.ink900),
+            style: AppTheme.tabularFigure(fontSize: 22)
+                .copyWith(color: AppTheme.ink900, height: 1.1),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 2),
           Text(
             label,
-            style: const TextStyle(fontSize: 12, color: AppTheme.ink500),
+            style: const TextStyle(
+              fontSize: 12,
+              height: 1.2,
+              color: AppTheme.ink500,
+            ),
           ),
         ],
       ),
     );
   }
 }
+
+/// Shared capsule progress bar alias for deck home and its tests.
+typedef DeckProgressBar = AppProgressBar;
 
 /// Due-queue track (Task R2): true ratio bar, both ends labelled
 /// (reviewed on the left, remaining on the right). Numbers are
@@ -417,12 +456,7 @@ class _QueueTrack extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Expanded(
-          child: LinearProgressIndicator(
-            value: ratio,
-            backgroundColor: AppTheme.borderSubtle,
-            valueColor:
-                const AlwaysStoppedAnimation<Color>(AppTheme.ink800),
-          ),
+          child: DeckProgressBar(value: ratio),
         ),
         const SizedBox(width: 8),
         Text(
@@ -455,7 +489,8 @@ class LoadErrorCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: AppTheme.card,
             borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-            border: Border.all(color: AppTheme.borderSubtle),
+            border: Border.all(color: AppTheme.hairline),
+            boxShadow: AppTheme.raisedMd,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -530,12 +565,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                         style: const TextStyle(color: AppTheme.ink500),
                       ),
                       const SizedBox(height: 4),
-                      LinearProgressIndicator(
-                        value: node.aggregateProgress,
-                        backgroundColor: AppTheme.borderSubtle,
-                        valueColor: const AlwaysStoppedAnimation<Color>(
-                            AppTheme.ink800),
-                      ),
+                      DeckProgressBar(value: node.aggregateProgress),
                     ],
                   ),
                 ),
@@ -614,7 +644,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
         color: AppTheme.card,
         borderRadius: BorderRadius.circular(AppTheme.panelRadius),
         border: Border.all(color: AppTheme.hairline),
-        boxShadow: pressed ? AppTheme.insetSm : AppTheme.raisedMd,
+        boxShadow: pressed ? AppTheme.pressedShadow : AppTheme.raisedMd,
       ),
       child: widget.depth > 0
           ? ClipRRect(
@@ -677,12 +707,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                   style: const TextStyle(color: AppTheme.ink500),
                 ),
                 const SizedBox(height: 4),
-                LinearProgressIndicator(
-                  value: node.aggregateProgress,
-                  backgroundColor: AppTheme.borderSubtle,
-                  valueColor:
-                      const AlwaysStoppedAnimation<Color>(AppTheme.ink800),
-                ),
+                DeckProgressBar(value: node.aggregateProgress),
               ],
             ),
           ),
@@ -783,6 +808,8 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
     try {
       final decks = await DeckRepository(db).getAll();
       final cards = await CardRepository(db).getAll();
+      final revlogs = await RevlogRepository(db).getAll();
+      final reviewedToday = Stats.from(revlogs).reviewedToday;
       // Per-deck anchors (final-review fix): each deck's day
       // number counts from ITS OWN collection creation
       // (`crt_<deckId>`, global `crt` fallback for legacy
@@ -812,6 +839,7 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
         dbPath: dbPath,
         mediaDirectory: mediaDirectory,
         summaries: summaries,
+        reviewedToday: reviewedToday,
       );
     } finally {
       await db.close();
@@ -844,6 +872,7 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
         final data = snapshot.data!;
         return DeckHome(
           decks: data.summaries,
+          reviewedToday: data.reviewedToday,
           onOpenDeck: (deck) async {
             if (deck.id == null) return;
             await Navigator.of(context).push(
@@ -917,11 +946,13 @@ class _DeckHomeData {
     required this.dbPath,
     required this.mediaDirectory,
     required this.summaries,
+    required this.reviewedToday,
   });
 
   final String dbPath;
   final Directory mediaDirectory;
   final List<DeckProgress> summaries;
+  final int reviewedToday;
 }
 
 /// Opens a review session for one deck and shows it, closing the

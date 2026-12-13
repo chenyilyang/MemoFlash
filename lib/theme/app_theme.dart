@@ -153,4 +153,31 @@ class AppTheme {
       color: Color(0x73848C9C),
     ),
   ];
+
+  /// Clean drop shadow for dark primary pill buttons (BlurStyle.normal, no white halo).
+  static const List<BoxShadow> primaryButtonShadow = <BoxShadow>[
+    BoxShadow(
+      offset: Offset(0, 4),
+      blurRadius: 12,
+      color: Color(0x52181A20),
+    ),
+  ];
+
+  /// Clean drop shadow for small capsule pills inside cards (BlurStyle.normal, no white halo).
+  static const List<BoxShadow> pillShadow = <BoxShadow>[
+    BoxShadow(
+      offset: Offset(0, 2),
+      blurRadius: 6,
+      color: Color(0x47A6AEBD),
+    ),
+  ];
+
+  /// Clean reduced shadow for pressed raised controls (BlurStyle.normal, no BlurStyle.inner).
+  static const List<BoxShadow> pressedShadow = <BoxShadow>[
+    BoxShadow(
+      offset: Offset(0, 1),
+      blurRadius: 3,
+      color: Color(0x52A6AEBD),
+    ),
+  ];
 }

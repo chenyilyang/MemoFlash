@@ -139,25 +139,30 @@ void main() {
       contains(const FontFeature.tabularFigures()),
     );
 
-    final insetContainerFinder = find.ancestor(
+    final noticeContainerFinder = find.ancestor(
       of: lineFinder,
       matching: find.byWidgetPredicate(
         (w) =>
             w is Container &&
             w.decoration is BoxDecoration &&
-            (w.decoration! as BoxDecoration).boxShadow == AppTheme.insetSm,
+            (w.decoration! as BoxDecoration).borderRadius ==
+                BorderRadius.circular(13),
       ),
     );
-    expect(insetContainerFinder, findsOneWidget);
-    final insetDecoration =
-        tester.widget<Container>(insetContainerFinder).decoration!
+    expect(noticeContainerFinder, findsOneWidget);
+    final noticeDecoration =
+        tester.widget<Container>(noticeContainerFinder).decoration!
             as BoxDecoration;
-    expect(insetDecoration.color, AppTheme.surface);
-    expect(insetDecoration.borderRadius, BorderRadius.circular(13));
-    expect(insetDecoration.boxShadow, AppTheme.insetSm);
+    expect(noticeDecoration.color, AppTheme.surface);
+    expect(noticeDecoration.borderRadius, BorderRadius.circular(13));
+    expect(
+      noticeDecoration.border,
+      Border.all(color: AppTheme.borderSubtle),
+    );
+    expect(noticeDecoration.boxShadow, isNull);
 
     final dotFinder = find.descendant(
-      of: insetContainerFinder,
+      of: noticeContainerFinder,
       matching: find.byWidgetPredicate(
         (w) =>
             w is Container &&
@@ -189,19 +194,25 @@ void main() {
     final completeFinder = find.text('音频齐全');
     expect(completeFinder, findsOneWidget);
 
-    final insetContainerFinder = find.ancestor(
+    final noticeContainerFinder = find.ancestor(
       of: completeFinder,
       matching: find.byWidgetPredicate(
         (w) =>
             w is Container &&
             w.decoration is BoxDecoration &&
-            (w.decoration! as BoxDecoration).boxShadow == AppTheme.insetSm,
+            (w.decoration! as BoxDecoration).borderRadius ==
+                BorderRadius.circular(13),
       ),
     );
-    expect(insetContainerFinder, findsOneWidget);
+    expect(noticeContainerFinder, findsOneWidget);
+    final noticeDecoration =
+        tester.widget<Container>(noticeContainerFinder).decoration!
+            as BoxDecoration;
+    expect(noticeDecoration.border, Border.all(color: AppTheme.borderSubtle));
+    expect(noticeDecoration.boxShadow, isNull);
 
     final dotFinder = find.descendant(
-      of: insetContainerFinder,
+      of: noticeContainerFinder,
       matching: find.byWidgetPredicate(
         (w) =>
             w is Container &&
@@ -329,39 +340,38 @@ void main() {
 
       final wordOn = trackDecoration('settings-toggle-autoplay-word');
       expect(wordOn.color, AppTheme.ink900);
-      expect(
-        wordOn.borderRadius,
-        BorderRadius.circular(AppTheme.controlRadius),
-      );
+      expect(wordOn.borderRadius, BorderRadius.circular(15.0));
+      expect(wordOn.border, Border.all(color: AppTheme.primaryButtonBorder));
+      expect(wordOn.boxShadow, isNull);
 
       final exampleOff = trackDecoration('settings-toggle-autoplay-example');
-      expect(exampleOff.color, AppTheme.surface);
-      expect(exampleOff.boxShadow, AppTheme.insetMd);
-      expect(
-        exampleOff.borderRadius,
-        BorderRadius.circular(AppTheme.controlRadius),
-      );
+      expect(exampleOff.color, AppTheme.canvas);
+      expect(exampleOff.borderRadius, BorderRadius.circular(15.0));
+      expect(exampleOff.border, Border.all(color: AppTheme.borderSubtle));
+      expect(exampleOff.boxShadow, isNull);
 
       final mutedOff = trackDecoration('settings-toggle-muted');
-      expect(mutedOff.color, AppTheme.surface);
-      expect(mutedOff.boxShadow, AppTheme.insetMd);
+      expect(mutedOff.color, AppTheme.canvas);
+      expect(mutedOff.border, Border.all(color: AppTheme.borderSubtle));
+      expect(mutedOff.boxShadow, isNull);
 
       await tester.tap(
         find.byKey(const ValueKey('settings-toggle-autoplay-example')),
       );
       await tester.pumpAndSettle();
-      expect(
-        trackDecoration('settings-toggle-autoplay-example').color,
-        AppTheme.ink900,
-      );
+      final exampleOn = trackDecoration('settings-toggle-autoplay-example');
+      expect(exampleOn.color, AppTheme.ink900);
+      expect(exampleOn.border, Border.all(color: AppTheme.primaryButtonBorder));
+      expect(exampleOn.boxShadow, isNull);
 
       await tester.tap(
         find.byKey(const ValueKey('settings-toggle-autoplay-word')),
       );
       await tester.pumpAndSettle();
       final wordOff = trackDecoration('settings-toggle-autoplay-word');
-      expect(wordOff.color, AppTheme.surface);
-      expect(wordOff.boxShadow, AppTheme.insetMd);
+      expect(wordOff.color, AppTheme.canvas);
+      expect(wordOff.border, Border.all(color: AppTheme.borderSubtle));
+      expect(wordOff.boxShadow, isNull);
     });
   });
 
@@ -559,6 +569,69 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('delete-model-zh')));
       await tester.pumpAndSettle();
       expect(find.text('暂无已下载模型'), findsOneWidget);
+    });
+
+    testWidgets('language, models count, and delete pills use StadiumBorder ShapeDecoration with pillShadow, and embedded tab uses surface', (tester) async {
+      final settingsStore = TranslationSettingsStore(deviceLocaleTag: 'zh-CN');
+      final translator = _FakeTranslatorBackend()
+        ..downloaded.add(TranslateLanguage.english);
+      final service = TranslationService(
+        settingsStore: settingsStore,
+        translatorBackend: translator,
+        languageIdBackend: _FakeLangIdBackend(),
+        cacheStore: InMemoryTranslationCache(),
+      );
+      await service.ensureAvailabilityChecked();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsPage(
+            settingsStore: AudioSettingsStore(),
+            showAppBar: false,
+            translationSettingsStore: settingsStore,
+            translationService: service,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+      expect(scaffold.backgroundColor, AppTheme.surface);
+
+      const expectedPill = ShapeDecoration(
+        color: AppTheme.surface,
+        shape: StadiumBorder(
+          side: BorderSide(color: AppTheme.hairline),
+        ),
+        shadows: AppTheme.pillShadow,
+      );
+
+      final langPill = tester.widget<Container>(
+        find.ancestor(
+          of: find.text(LanguageCatalog.displayName(TranslateLanguage.chinese)),
+          matching: find.byType(Container),
+        ).first,
+      );
+      expect(langPill.decoration, expectedPill);
+
+      final countPill = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('1 个'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      expect(countPill.decoration, expectedPill);
+
+      await tester.tap(find.byKey(const ValueKey('settings-downloaded-models-row')));
+      await tester.pumpAndSettle();
+
+      final deletePill = tester.widget<Container>(
+        find.descendant(
+          of: find.byKey(const ValueKey('delete-model-en')),
+          matching: find.byType(Container),
+        ).first,
+      );
+      expect(deletePill.decoration, expectedPill);
     });
   });
 }

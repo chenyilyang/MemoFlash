@@ -16,6 +16,7 @@ import 'package:memojourney/import/apkg_importer.dart';
 import 'package:memojourney/media/media_store.dart';
 import 'package:memojourney/render/bridge.dart';
 import 'package:memojourney/scheduling/fsrs6.dart';
+import 'package:memojourney/theme/app_progress_bar.dart';
 import 'package:memojourney/theme/app_theme.dart';
 import 'package:memojourney/theme/pressable.dart';
 import 'package:memojourney/translation/network_status.dart';
@@ -476,13 +477,31 @@ void main() {
     expect(session.graded, isEmpty);
   });
 
-  testWidgets('deck capsule is an inset pill in the AppBar', (tester) async {
-    final session = await buildSession(
-      card: refCard(),
-      note: testNote(),
-      noteType: plainNoteType(),
-      mediaDir: mediaDir,
+  testWidgets('deck capsule is a StadiumBorder pill in the AppBar and excludes new cards from 待复习', (tester) async {
+    final db = AnkiDatabase(InMemoryDatabaseBackend());
+    final session = ReviewSession(
+      db: db,
+      deck: Deck(id: 1, name: 'Test'),
+      entries: [
+        ReviewEntry(card: refCard(), note: testNote(), noteType: plainNoteType()),
+        ReviewEntry(
+          card: const Card(
+            id: 2,
+            nid: 1,
+            did: 1,
+            ord: 0,
+            due: 0,
+            ivl: 0,
+            type: 0,
+            queue: 0,
+          ),
+          note: testNote(),
+          noteType: plainNoteType(),
+        ),
+      ],
+      mediaStore: MediaStore(directory: mediaDir),
     );
+    addTearDown(() async => session.close());
     await tester.pumpWidget(
       MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
     );
@@ -491,24 +510,24 @@ void main() {
     final pillFinder = find.byKey(const ValueKey('deck-pill'));
     expect(pillFinder, findsOneWidget);
     final pill = tester.widget<Container>(pillFinder);
-    expect(pill.decoration, isA<BoxDecoration>());
-    final decoration = pill.decoration! as BoxDecoration;
-    expect(decoration.boxShadow, AppTheme.insetSm);
+    expect(pill.decoration, isA<ShapeDecoration>());
+    final decoration = pill.decoration! as ShapeDecoration;
     expect(
-      decoration.borderRadius,
-      BorderRadius.circular(AppTheme.controlRadius),
+      decoration.shape,
+      const StadiumBorder(side: BorderSide(color: AppTheme.hairline)),
     );
+    expect(decoration.shadows, AppTheme.pillShadow);
     expect(
       find.descendant(of: pillFinder, matching: find.text('Test')),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: pillFinder, matching: find.text('待复习 1 · 新卡 0')),
+      find.descendant(of: pillFinder, matching: find.text('待复习 1 · 新卡 1')),
       findsOneWidget,
     );
   });
 
-  testWidgets('progress track is an inset slot with a dark fill',
+  testWidgets('progress bar uses shared AppProgressBar with minFillWidth >= 8 on tiny ratio',
       (tester) async {
     final session = await _buildTwoCardSession(mediaDir: mediaDir);
     await tester.pumpWidget(
@@ -516,30 +535,42 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final track = tester.widget<Container>(
-      find.byKey(const ValueKey('review-progress-track')),
-    );
-    expect(track.decoration, isA<BoxDecoration>());
-    final trackDecoration = track.decoration! as BoxDecoration;
-    expect(trackDecoration.boxShadow, AppTheme.insetSm);
-
-    final fillBefore = tester.widget<FractionallySizedBox>(
-      find.byKey(const ValueKey('review-progress-fill')),
-    );
-    expect(fillBefore.widthFactor, 0.0);
+    final trackFinder = find.byKey(const ValueKey('review-progress-track'));
+    final barBefore = tester.widget<AppProgressBar>(trackFinder);
+    expect(barBefore.value, 0.0);
+    expect(barBefore.minFillWidth, 8.0);
 
     await tester.tap(find.text('显示答案'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('良好'));
     await tester.pumpAndSettle();
 
-    final fillAfter = tester.widget<FractionallySizedBox>(
-      find.byKey(const ValueKey('review-progress-fill')),
+    final barAfter = tester.widget<AppProgressBar>(trackFinder);
+    expect(barAfter.value, 0.5);
+
+    // Tiny ratio check via AppProgressBar directly (e.g. 1 / 600).
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            child: AppProgressBar(
+              key: ValueKey('tiny-review-bar'),
+              value: 1 / 600,
+            ),
+          ),
+        ),
+      ),
     );
-    expect(fillAfter.widthFactor, 0.5);
+    final tinyContainers = find.descendant(
+      of: find.byKey(const ValueKey('tiny-review-bar')),
+      matching: find.byType(Container),
+    );
+    expect(tinyContainers, findsNWidgets(2));
+    expect(tester.getRect(tinyContainers.last).width, greaterThanOrEqualTo(8.0));
   });
 
-  testWidgets('show-answer is a full-width dark pill button', (tester) async {
+  testWidgets('show-answer is a full-width dark StadiumBorder pill button', (tester) async {
     final session = await buildSession(
       card: refCard(),
       note: testNote(),
@@ -554,35 +585,48 @@ void main() {
     final button = tester.widget<Container>(
       find.byKey(const ValueKey('show-answer-button')),
     );
-    expect(button.decoration, isA<BoxDecoration>());
-    final decoration = button.decoration! as BoxDecoration;
+    expect(button.decoration, isA<ShapeDecoration>());
+    final decoration = button.decoration! as ShapeDecoration;
     expect(decoration.gradient, AppTheme.primaryButtonGradient);
     expect(
-      decoration.borderRadius,
-      BorderRadius.circular(AppTheme.controlRadius),
+      decoration.shape,
+      const StadiumBorder(side: BorderSide(color: AppTheme.primaryButtonBorder)),
     );
+    expect(decoration.shadows, AppTheme.primaryButtonShadow);
 
     await tester.tap(find.text('显示答案'));
     await tester.pumpAndSettle();
     expect(find.text('良好'), findsOneWidget);
   });
 
-  testWidgets('rate button shows the inset pressed state while held',
+  testWidgets('rate button shows pressed shadow while held without BlurStyle.inner',
       (tester) async {
     final session =
         await _pumpReviewPageWithAnswerShown(tester, mediaDir);
 
-    BoxDecoration decorationOf() =>
+    BoxDecoration goodDecoration() =>
         tester.widget<Container>(find.byKey(const ValueKey('rate-good')))
             .decoration! as BoxDecoration;
-    expect(decorationOf().boxShadow, AppTheme.raisedSm);
+    BoxDecoration againDecoration() =>
+        tester.widget<Container>(find.byKey(const ValueKey('rate-again')))
+            .decoration! as BoxDecoration;
+    expect(goodDecoration().boxShadow, AppTheme.primaryButtonShadow);
+    expect(againDecoration().boxShadow, AppTheme.raisedSm);
 
-    final gesture =
+    final againGesture =
+        await tester.startGesture(tester.getCenter(find.text('重来')));
+    await tester.pump();
+    expect(againDecoration().boxShadow, AppTheme.pressedShadow);
+    await againGesture.cancel();
+    await tester.pump();
+    expect(againDecoration().boxShadow, AppTheme.raisedSm);
+
+    final goodGesture =
         await tester.startGesture(tester.getCenter(find.text('良好')));
     await tester.pump();
-    expect(decorationOf().boxShadow, AppTheme.insetSm);
+    expect(goodDecoration().boxShadow, AppTheme.primaryPressedShadow);
 
-    await gesture.up();
+    await goodGesture.up();
     await tester.pump();
     expect(session.graded, [Rating.good]);
   });
@@ -600,16 +644,16 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    BoxDecoration decorationOf() =>
+    ShapeDecoration decorationOf() =>
         tester.widget<Container>(
           find.byKey(const ValueKey('show-answer-button')),
-        ).decoration! as BoxDecoration;
-    expect(decorationOf().boxShadow, AppTheme.raisedSm);
+        ).decoration! as ShapeDecoration;
+    expect(decorationOf().shadows, AppTheme.primaryButtonShadow);
 
     final gesture =
         await tester.startGesture(tester.getCenter(find.text('显示答案')));
     await tester.pump();
-    expect(decorationOf().boxShadow, AppTheme.primaryPressedShadow);
+    expect(decorationOf().shadows, AppTheme.primaryPressedShadow);
 
     await gesture.up();
     await tester.pumpAndSettle();
@@ -1220,7 +1264,7 @@ void main() {
     visible.value = true;
     await tester.pumpAndSettle();
     expect(find.text('当前平台暂不支持卡片预览'), findsOneWidget);
-  });
+  }, skip: !(Platform.isLinux || Platform.isWindows));
 
   testWidgets('音量图标 push 设置页时隐藏 host，pop 后恢复', (tester) async {
     // Production loader wiring (not a hand-wired callback): the
@@ -1690,6 +1734,218 @@ void main() {
       // Deleting French model hides it for the French card as well.
       await translationService.deleteDownloadedModel(TranslateLanguage.french);
       expect(await session.canInjectTranslationForCurrentCard(), isFalse);
+    });
+  });
+
+  group('Review card container sizing & deck pill title', () {
+    test('formatReviewDeckTitle shows readable leaf segment for nested decks',
+        () {
+      expect(
+        formatReviewDeckTitle('4000 Essential English Words - Book 1::Unit 1'),
+        'Unit 1',
+      );
+      expect(formatReviewDeckTitle('JLPT::N3::Lesson 12'), 'Lesson 12');
+      expect(formatReviewDeckTitle('Test'), 'Test');
+      expect(formatReviewDeckTitle('  Book 1 ::  Unit 2  '), 'Unit 2');
+      expect(formatReviewDeckTitle('Book 1::'), 'Book 1');
+    });
+
+    testWidgets(
+        'top bar deck-pill shows leaf segment and preserves count line on narrow screen',
+        (tester) async {
+      tester.view.physicalSize = const Size(375, 812);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const fullDeckName = '4000 Essential English Words - Book 1::Unit 1';
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: fullDeckName),
+        entries: [
+          ReviewEntry(
+            card: refCard(),
+            note: testNote(),
+            noteType: plainNoteType(),
+          ),
+          ReviewEntry(
+            card: const Card(
+              id: 2,
+              nid: 1,
+              did: 1,
+              ord: 0,
+              due: 0,
+              ivl: 0,
+              type: 0,
+              queue: 0,
+            ),
+            note: testNote(),
+            noteType: plainNoteType(),
+          ),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+      );
+      addTearDown(() async => session.close());
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+      );
+      await tester.pumpAndSettle();
+
+      final pillFinder = find.byKey(const ValueKey('deck-pill'));
+      expect(pillFinder, findsOneWidget);
+      expect(
+        find.descendant(of: pillFinder, matching: find.text('Unit 1')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: pillFinder,
+          matching: find.textContaining('::'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: pillFinder,
+          matching: find.text('待复习 1 · 新卡 1'),
+        ),
+        findsOneWidget,
+      );
+      final tooltip = tester.widget<Tooltip>(
+        find.ancestor(of: pillFinder, matching: find.byType(Tooltip)),
+      );
+      expect(tooltip.message, fullDeckName);
+    });
+
+    testWidgets(
+        'card container fills available width and height across screen sizes and keeps bottom bar fixed',
+        (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      for (final size in const [
+        Size(375, 667),
+        Size(393, 852),
+        Size(768, 1024),
+      ]) {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+
+        final session = await buildSession(
+          card: refCard(),
+          note: testNote(),
+          noteType: plainNoteType(),
+          mediaDir: mediaDir,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+        );
+        await tester.pumpAndSettle();
+
+        final cardFinder = find.byKey(const ValueKey('review-card-container'));
+        expect(cardFinder, findsOneWidget);
+        final container = tester.widget<Container>(cardFinder);
+        final decoration = container.decoration! as BoxDecoration;
+        expect(decoration.color, AppTheme.card);
+        expect(
+          decoration.borderRadius,
+          BorderRadius.circular(AppTheme.cardRadius),
+        );
+        expect(decoration.border, Border.all(color: AppTheme.hairline));
+        expect(decoration.boxShadow, AppTheme.raisedLg);
+
+        final cardRect = tester.getRect(cardFinder);
+        final progressRect =
+            tester.getRect(find.byKey(const ValueKey('review-progress-track')));
+        final showAnswerRect =
+            tester.getRect(find.byKey(const ValueKey('show-answer-button')));
+
+        expect(cardRect.left, 16.0);
+        expect(cardRect.right, size.width - 16.0);
+        expect(cardRect.width, size.width - 32.0);
+        expect(cardRect.top, greaterThanOrEqualTo(progressRect.bottom));
+        expect(cardRect.top, lessThanOrEqualTo(progressRect.bottom + 16.0));
+        expect(cardRect.bottom, lessThanOrEqualTo(showAnswerRect.top));
+        expect(cardRect.bottom, greaterThanOrEqualTo(showAnswerRect.top - 20.0));
+        expect(cardRect.height, greaterThan(300.0));
+
+        // Tall content scrolls inside the card without shifting the bottom button.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ReviewPage(
+              session: session,
+              pageHost: (context, html, bridge) => SingleChildScrollView(
+                child: SizedBox(height: 2500, child: Text(html)),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.getRect(cardFinder), cardRect);
+        expect(
+          tester.getRect(find.byKey(const ValueKey('show-answer-button'))),
+          showAnswerRect,
+        );
+
+        // Revealed state fills between progress bar and grading bar.
+        await tester.tap(find.text('显示答案'));
+        await tester.pumpAndSettle();
+
+        final revealedCardRect = tester.getRect(cardFinder);
+        final rateGoodRect =
+            tester.getRect(find.byKey(const ValueKey('rate-good')));
+        expect(revealedCardRect.width, size.width - 32.0);
+        expect(revealedCardRect.top, greaterThanOrEqualTo(progressRect.bottom));
+        expect(revealedCardRect.bottom, lessThanOrEqualTo(rateGoodRect.top));
+        expect(
+          revealedCardRect.bottom,
+          greaterThanOrEqualTo(rateGoodRect.top - 16.0),
+        );
+        expect(rateGoodRect.bottom, lessThanOrEqualTo(size.height));
+      }
+    });
+
+    testWidgets(
+        'card container stays bounded and bottom action stays visible when keyboard opens',
+        (tester) async {
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final session = await buildSession(
+        card: refCard(),
+        note: testNote(),
+        noteType: typeNoteType(),
+        mediaDir: mediaDir,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                viewInsets: const EdgeInsets.only(bottom: 300),
+              ),
+              child: ReviewPage(session: session, pageHost: testHost),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      final cardRect =
+          tester.getRect(find.byKey(const ValueKey('review-card-container')));
+      final showAnswerRect =
+          tester.getRect(find.byKey(const ValueKey('show-answer-button')));
+      expect(cardRect.width, 375.0 - 32.0);
+      expect(cardRect.height, greaterThan(100.0));
+      expect(showAnswerRect.bottom, lessThanOrEqualTo(667.0 - 300.0));
     });
   });
 }

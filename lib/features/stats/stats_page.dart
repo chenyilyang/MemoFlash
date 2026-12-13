@@ -13,9 +13,8 @@ import 'stats.dart';
 /// Statistics page (统计 tab body) using the Draft E layout:
 /// - Hero card with a giant tabular streak figure and a circular
 ///   progress ring for today's progress.
-/// - 2×2 stat boxes displaying regular-weight tabular figures
-///   (Points / Words Mastered / Reviewed Today / Due Today).
-/// - Inset progress track panel for today's review progress.
+/// - 2×2 compact stat boxes matching DeckHome tiles (Due Review /
+///   New Cards / Mastered / Total Cards).
 ///
 /// True zeros print as `0`; a figure with no data behind it prints
 /// as a grey dash. RUL-10: Day Streak is the dash case — with no
@@ -23,17 +22,28 @@ import 'stats.dart';
 /// report, so it prints a muted `—`; otherwise it prints the number,
 /// including a lapsed streak of 0.
 ///
-/// [dueToday] is the number of cards still due today across all
-/// decks; today's progress is reviewed / (reviewed + due). With
-/// nothing reviewed and nothing due, progress is 0.
+/// [reviewDue] is due review cards excluding new cards; [newCount]
+/// is new cards; [pendingStudy] = reviewDue + newCount. Today's
+/// progress is reviewed / (reviewed + pendingStudy). With nothing
+/// reviewed and nothing pending, progress is 0.
 class StatsPage extends StatelessWidget {
-  const StatsPage({super.key, required this.stats, this.dueToday = 0});
+  const StatsPage({
+    super.key,
+    required this.stats,
+    this.reviewDue = 0,
+    this.newCount = 0,
+    this.totalCards = 0,
+  });
 
   final Stats stats;
-  final int dueToday;
+  final int reviewDue;
+  final int newCount;
+  final int totalCards;
+
+  int get pendingStudy => reviewDue + newCount;
 
   double get progress {
-    final total = stats.reviewedToday + dueToday;
+    final total = stats.reviewedToday + pendingStudy;
     return total == 0 ? 0.0 : stats.reviewedToday / total;
   }
 
@@ -43,13 +53,14 @@ class StatsPage extends StatelessWidget {
     final percent = (progress * 100).round();
 
     return ListView(
-      padding: const EdgeInsets.all(AppTheme.cardPadding),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
       children: [
         Container(
           padding: const EdgeInsets.all(AppTheme.cardPadding),
           decoration: BoxDecoration(
             color: AppTheme.card,
             borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            border: Border.all(color: AppTheme.hairline),
             boxShadow: AppTheme.raisedLg,
           ),
           child: Row(
@@ -109,10 +120,11 @@ class StatsPage extends StatelessWidget {
               Container(
                 width: 104,
                 height: 104,
-                decoration: const BoxDecoration(
+                decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: AppTheme.surface,
-                  boxShadow: AppTheme.raisedMd,
+                  border: Border.all(color: AppTheme.hairline),
+                  boxShadow: AppTheme.raisedSm,
                 ),
                 child: Stack(
                   alignment: Alignment.center,
@@ -165,74 +177,29 @@ class StatsPage extends StatelessWidget {
             ],
           ),
         ),
-        const SizedBox(height: AppTheme.gap),
+        const SizedBox(height: 14),
         Row(
           children: [
             Expanded(
-              child: _StatCell(label: '积分', value: '${stats.points}'),
+              child: _StatCell(label: '待复习', value: '$reviewDue'),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _StatCell(label: '新卡', value: '$newCount'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
             Expanded(
               child: _StatCell(label: '已掌握', value: '${stats.mastered}'),
             ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
+            const SizedBox(width: 10),
             Expanded(
-              child: _StatCell(
-                label: '今日已复习',
-                value: '${stats.reviewedToday}',
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _StatCell(label: '待复习', value: '$dueToday'),
+              child: _StatCell(label: '总卡片', value: '$totalCards'),
             ),
           ],
-        ),
-        const SizedBox(height: AppTheme.gap),
-        Container(
-          padding: const EdgeInsets.all(AppTheme.cardPadding),
-          decoration: BoxDecoration(
-            color: AppTheme.card,
-            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
-            boxShadow: AppTheme.raisedMd,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '今日已复习 ${stats.reviewedToday} 张 · 待复习 $dueToday 张',
-                style: const TextStyle(
-                  fontSize: 14,
-                  color: AppTheme.ink700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Container(
-                height: 8,
-                padding: const EdgeInsets.all(1.5),
-                decoration: BoxDecoration(
-                  color: AppTheme.surface,
-                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-                  boxShadow: AppTheme.insetSm,
-                ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-                  child: LinearProgressIndicator(
-                    value: progress,
-                    backgroundColor: Colors.transparent,
-                    minHeight: 5,
-                    valueColor: const AlwaysStoppedAnimation<Color>(
-                      AppTheme.ink800,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
         ),
       ],
     );
@@ -248,27 +215,29 @@ class _StatCell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
       decoration: BoxDecoration(
         color: AppTheme.card,
         borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+        border: Border.all(color: AppTheme.hairline),
         boxShadow: AppTheme.raisedSm,
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Text(
+            value,
+            style: AppTheme.tabularFigure(fontSize: 22)
+                .copyWith(color: AppTheme.ink900, height: 1.1),
+          ),
+          const SizedBox(height: 2),
           Text(
             label,
             style: const TextStyle(
               fontSize: 12,
-              fontWeight: FontWeight.w700,
+              height: 1.2,
               color: AppTheme.ink500,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            style: AppTheme.tabularFigure(fontSize: 24).copyWith(
-              color: AppTheme.ink900,
             ),
           ),
         ],
@@ -293,7 +262,8 @@ class StatsPageLoader extends StatefulWidget {
 }
 
 class _StatsPageLoaderState extends State<StatsPageLoader> {
-  late Future<({Stats stats, int dueToday})> _future;
+  late Future<({Stats stats, int reviewDue, int newCount, int totalCards})>
+      _future;
 
   @override
   void initState() {
@@ -315,7 +285,8 @@ class _StatsPageLoaderState extends State<StatsPageLoader> {
     });
   }
 
-  Future<({Stats stats, int dueToday})> _load() async {
+  Future<({Stats stats, int reviewDue, int newCount, int totalCards})>
+      _load() async {
     final dir = await getApplicationDocumentsDirectory();
     final base = Directory('${dir.path}/memojourney');
     // First-launch guarantee (Task 12, same as ReviewSession.open
@@ -337,21 +308,31 @@ class _StatsPageLoaderState extends State<StatsPageLoader> {
       for (final card in cards) {
         (byDeck[card.did] ??= []).add(card);
       }
-      var dueToday = 0;
+      var reviewDue = 0;
+      var newCount = 0;
+      var totalCards = 0;
       for (final deck in decks) {
         final crt = (deck.id != null
                 ? await db.meta('crt_${deck.id}')
                 : null) ??
             globalCrt;
         final todayAnkiDay = crt == null ? 0 : _ankiDay(crt, nowSeconds);
-        dueToday += DeckProgress.summarize(
+        final summary = DeckProgress.summarize(
           deck,
           byDeck[deck.id] ?? const [],
           todayAnkiDay,
           nowSeconds,
-        ).due;
+        );
+        reviewDue += summary.reviewDue;
+        newCount += summary.newCount;
+        totalCards += summary.total;
       }
-      return (stats: Stats.from(revlogs), dueToday: dueToday);
+      return (
+        stats: Stats.from(revlogs),
+        reviewDue: reviewDue,
+        newCount: newCount,
+        totalCards: totalCards,
+      );
     } finally {
       await db.close();
     }
@@ -364,7 +345,8 @@ class _StatsPageLoaderState extends State<StatsPageLoader> {
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<({Stats stats, int dueToday})>(
+    return FutureBuilder<
+        ({Stats stats, int reviewDue, int newCount, int totalCards})>(
       future: _future,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
@@ -381,7 +363,12 @@ class _StatsPageLoaderState extends State<StatsPageLoader> {
           );
         }
         final data = snapshot.data!;
-        return StatsPage(stats: data.stats, dueToday: data.dueToday);
+        return StatsPage(
+          stats: data.stats,
+          reviewDue: data.reviewDue,
+          newCount: data.newCount,
+          totalCards: data.totalCards,
+        );
       },
     );
   }

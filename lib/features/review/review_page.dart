@@ -19,6 +19,7 @@ import '../../render/bridge.dart';
 import '../../render/card_renderer.dart';
 import '../../render/harmonization.dart';
 import '../../scheduling/fsrs6.dart';
+import '../../theme/app_progress_bar.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/pressable.dart';
 import '../../translation/sentence_sanitizer.dart';
@@ -66,6 +67,22 @@ String formatPreview(Duration duration) {
   if (duration.inDays >= 1) return '${duration.inDays} 天';
   if (duration.inMinutes >= 1) return '${duration.inMinutes} 分钟';
   return '不到 1 分钟';
+}
+
+/// Formats a deck name for the compact review AppBar pill.
+///
+/// Anki nests decks with `::` (e.g.
+/// `4000 Essential English Words - Book 1::Unit 1`). Showing the full
+/// path in a narrow pill truncates awkwardly through the leaf segment;
+/// returning the leaf segment keeps the active subdeck readable.
+String formatReviewDeckTitle(String rawName) {
+  final segments = rawName
+      .split('::')
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+  if (segments.isEmpty) return rawName.trim();
+  return segments.last;
 }
 
 /// A review session: the queue, the scheduling decisions, and the
@@ -947,13 +964,14 @@ class _ReviewPageState extends State<ReviewPage> {
                           horizontal: 18,
                           vertical: 9,
                         ),
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: AppTheme.surface,
-                          borderRadius:
-                              BorderRadius.circular(AppTheme.controlRadius),
-                          border: Border.all(color: AppTheme.hairline),
-                          boxShadow:
-                              pressed ? AppTheme.insetSm : AppTheme.raisedSm,
+                          shape: const StadiumBorder(
+                            side: BorderSide(color: AppTheme.hairline),
+                          ),
+                          shadows: pressed
+                              ? AppTheme.pressedShadow
+                              : AppTheme.pillShadow,
                         ),
                         child: const Text(
                           '取消',
@@ -977,15 +995,16 @@ class _ReviewPageState extends State<ReviewPage> {
                           horizontal: 18,
                           vertical: 9,
                         ),
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           gradient: AppTheme.primaryButtonGradient,
-                          borderRadius:
-                              BorderRadius.circular(AppTheme.controlRadius),
-                          border:
-                              Border.all(color: AppTheme.primaryButtonBorder),
-                          boxShadow: pressed
+                          shape: const StadiumBorder(
+                            side: BorderSide(
+                              color: AppTheme.primaryButtonBorder,
+                            ),
+                          ),
+                          shadows: pressed
                               ? AppTheme.primaryPressedShadow
-                              : AppTheme.raisedSm,
+                              : AppTheme.primaryButtonShadow,
                         ),
                         child: const Text(
                           '继续下载',
@@ -1028,46 +1047,60 @@ class _ReviewPageState extends State<ReviewPage> {
         .skip(session.reviewedCount)
         .where((e) => e.card.type == 0)
         .length;
+    final reviewRemaining = remaining - newRemaining;
     final fraction = session.entries.isEmpty
         ? 0.0
         : (session.reviewedCount / session.entries.length).clamp(0.0, 1.0);
     return Scaffold(
+      backgroundColor: AppTheme.surface,
+      resizeToAvoidBottomInset: true,
       appBar: widget.showAppBar
           // Top-bar exception (2026-11-03): raised above the
           // WebView card below; other native chrome stays flat.
           ? AppBar(
-              title: Container(
-                key: const ValueKey('deck-pill'),
-                padding:
-                    const EdgeInsets.symmetric(vertical: 7, horizontal: 14),
-                decoration: BoxDecoration(
-                  color: AppTheme.card,
-                  borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-                  boxShadow: AppTheme.insetSm,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Text(
-                      session.deck.name,
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w800,
-                        color: AppTheme.ink900,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+              centerTitle: true,
+              backgroundColor: AppTheme.surface,
+              foregroundColor: AppTheme.ink900,
+              scrolledUnderElevation: 0.0,
+              title: Tooltip(
+                message: session.deck.name,
+                child: Container(
+                  key: const ValueKey('deck-pill'),
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 7, horizontal: 14),
+                  decoration: const ShapeDecoration(
+                    color: AppTheme.card,
+                    shape: StadiumBorder(
+                      side: BorderSide(color: AppTheme.hairline),
                     ),
-                    Text(
-                      '待复习 $remaining · 新卡 $newRemaining',
-                      style: const TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.ink500,
+                    shadows: AppTheme.pillShadow,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Text(
+                        formatReviewDeckTitle(session.deck.name),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: AppTheme.ink900,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                    ),
-                  ],
+                      Text(
+                        '待复习 $reviewRemaining · 新卡 $newRemaining',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.ink500,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
                 ),
               ),
               elevation: 4.0,
@@ -1101,32 +1134,9 @@ class _ReviewPageState extends State<ReviewPage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: Container(
+                  child: AppProgressBar(
                     key: const ValueKey('review-progress-track'),
-                    height: 8,
-                    padding: const EdgeInsets.all(1.5),
-                    decoration: BoxDecoration(
-                      color: AppTheme.surface,
-                      borderRadius:
-                          BorderRadius.circular(AppTheme.controlRadius),
-                      boxShadow: AppTheme.insetSm,
-                    ),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: FractionallySizedBox(
-                        key: const ValueKey('review-progress-fill'),
-                        widthFactor: fraction,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius:
-                                BorderRadius.circular(AppTheme.controlRadius),
-                            gradient: const LinearGradient(
-                              colors: [AppTheme.ink700, AppTheme.ink900],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
+                    value: fraction,
                   ),
                 ),
                 Expanded(
@@ -1141,41 +1151,43 @@ class _ReviewPageState extends State<ReviewPage> {
                     session: session,
                   )
                 else
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: Pressable(
-                        onTap: () => session.reveal(),
-                        builder: (context, pressed) => Transform.scale(
-                          scale: pressed ? 0.98 : 1.0,
-                          child: Container(
-                            key: const ValueKey('show-answer-button'),
-                            decoration: BoxDecoration(
-                              gradient: AppTheme.primaryButtonGradient,
-                              borderRadius: BorderRadius.circular(
-                                AppTheme.controlRadius,
+                  SafeArea(
+                    top: false,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: Pressable(
+                          onTap: () => session.reveal(),
+                          builder: (context, pressed) => Transform.scale(
+                            scale: pressed ? 0.98 : 1.0,
+                            child: Container(
+                              key: const ValueKey('show-answer-button'),
+                              decoration: ShapeDecoration(
+                                gradient: AppTheme.primaryButtonGradient,
+                                shape: const StadiumBorder(
+                                  side: BorderSide(
+                                    color: AppTheme.primaryButtonBorder,
+                                  ),
+                                ),
+                                shadows: pressed
+                                    ? AppTheme.primaryPressedShadow
+                                    : AppTheme.primaryButtonShadow,
                               ),
-                              border: Border.all(
-                                color: AppTheme.primaryButtonBorder,
-                              ),
-                              boxShadow: pressed
-                                  ? AppTheme.primaryPressedShadow
-                                  : AppTheme.raisedSm,
-                            ),
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                vertical: 15,
-                                horizontal: 24,
-                              ),
-                              child: Center(
-                                child: Text(
-                                  '显示答案',
-                                  style: TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppTheme.primaryButtonText,
-                                    letterSpacing: 0.3,
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  vertical: 15,
+                                  horizontal: 24,
+                                ),
+                                child: Center(
+                                  child: Text(
+                                    '显示答案',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppTheme.primaryButtonText,
+                                      letterSpacing: 0.3,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -1201,7 +1213,7 @@ class _ReviewPageState extends State<ReviewPage> {
     // (see the hostVisible doc) and keep the host mounted.
     if ((Platform.isLinux || Platform.isWindows) &&
         widget.hostVisible?.value == false) {
-      return const SizedBox();
+      return const SizedBox.expand();
     }
     final html =
         session.revealed ? session.renderAnswer() : session.renderQuestion();
@@ -1242,6 +1254,16 @@ class _ReviewPageState extends State<ReviewPage> {
           instant ? Duration.zero : const Duration(milliseconds: 300),
       switchInCurve: Curves.easeOut,
       switchOutCurve: Curves.easeOut,
+      layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) {
+        return Stack(
+          fit: StackFit.expand,
+          alignment: Alignment.center,
+          children: <Widget>[
+            ...previousChildren,
+            ?currentChild,
+          ],
+        );
+      },
       transitionBuilder: (child, animation) {
         // Outgoing entries run their animation in reverse (1 -> 0):
         // the outgoing tween therefore starts at center (value 1)
@@ -1258,7 +1280,24 @@ class _ReviewPageState extends State<ReviewPage> {
       },
       child: KeyedSubtree(
         key: ValueKey(currentId),
-        child: _cardArea(context, session),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+          child: Container(
+            key: const ValueKey('review-card-container'),
+            width: double.infinity,
+            height: double.infinity,
+            decoration: BoxDecoration(
+              color: AppTheme.card,
+              borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+              border: Border.all(color: AppTheme.hairline),
+              boxShadow: AppTheme.raisedLg,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(AppTheme.cardRadius - 1),
+              child: _cardArea(context, session),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1307,7 +1346,7 @@ class _GradingBarState extends State<_GradingBar> {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.all(8),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
         child: Opacity(
           opacity: locked ? 0.48 : 1.0,
           child: IgnorePointer(
@@ -1374,7 +1413,11 @@ class _RateButton extends StatelessWidget {
                     end: Alignment.bottomRight,
                     colors: [AppTheme.elevated, AppTheme.card],
                   ),
-            boxShadow: pressed ? AppTheme.insetSm : AppTheme.raisedSm,
+            boxShadow: emphasized
+                ? (pressed
+                    ? AppTheme.primaryPressedShadow
+                    : AppTheme.primaryButtonShadow)
+                : (pressed ? AppTheme.pressedShadow : AppTheme.raisedSm),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1464,6 +1507,7 @@ class _WebViewHostState extends State<_WebViewHost> {
       final controller =
           WebViewController.fromPlatformCreationParams(params)
             ..setJavaScriptMode(JavaScriptMode.unrestricted)
+            ..setBackgroundColor(AppTheme.card)
             ..setNavigationDelegate(
               NavigationDelegate(
                 onPageFinished: (_) => unawaited(_injectTranslation()),
@@ -1485,6 +1529,8 @@ class _WebViewHostState extends State<_WebViewHost> {
       final platform = controller.platform;
       if (platform is AndroidWebViewController) {
         unawaited(platform.setMediaPlaybackRequiresUserGesture(false));
+        unawaited(platform.setUseWideViewPort(true));
+        unawaited(controller.enableZoom(false));
       }
       _controller = controller;
       _load();
@@ -1591,24 +1637,16 @@ class _WebViewUnavailableCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
+    return const Center(
       child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            border: Border.all(color: AppTheme.borderSubtle),
-            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
-          ),
-          child: const Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('当前平台暂不支持卡片预览'),
-              SizedBox(height: 8),
-              Text('此平台没有可用的 WebView 实现，卡片内容无法加载。'),
-            ],
-          ),
+        padding: EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('当前平台暂不支持卡片预览'),
+            SizedBox(height: 8),
+            Text('此平台没有可用的 WebView 实现，卡片内容无法加载。'),
+          ],
         ),
       ),
     );

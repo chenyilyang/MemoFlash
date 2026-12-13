@@ -1,20 +1,20 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:memojourney/render/harmonization.dart';
 
-// Layout-level harmonization (Task 14): the single injected style
-// block now also carries visible layout rules — centered narrow
-// column, padding, line-height, image presentation, type-input,
-// round sound buttons, cloze emphasis, answer-comparison spacing.
-// Still exactly one injected block; template structure, field
-// order, scripts and interactions are untouched.
-// Draft E re-token + strong unification: surface page (#e7ebf0),
-// card surface (#eaeff4), ink-900 text (#181a20), 26px card
-// radius, raisedLg neumorphic shadow (no !important), dark
-// capsule button, round neumorphic sound button, ink-series type
-// border, ink-900 cloze/correct, no gradient; `!important` only
-// on the generic `button` rule and app-owned classes (`.memo-*`,
-// `.cloze`) — never on template classes, span colors, or
-// display/visibility.
+// Layout-level harmonization (Task 14, updated for full-bleed card
+// container): the single injected style block carries full-width
+// interior layout rules — padding, line-height, image presentation,
+// type-input, round sound buttons, cloze emphasis, answer-comparison
+// spacing, and responsive overflow guards — while the native outer
+// container owns the Draft E card frame (26px radius, hairline,
+// raisedLg shadow). Still exactly one injected block; template
+// structure, field order, scripts and interactions are untouched.
+// Draft E re-token + strong unification: card surface (#eaeff4),
+// ink-900 text (#181a20), dark capsule button, round neumorphic
+// sound button, ink-series type border, ink-900 cloze/correct, no
+// gradient; `!important` only on the generic `button` rule and
+// app-owned classes (`.memo-*`, `.cloze`) — never on template
+// classes, span colors, or display/visibility.
 String _harmonizationBlock(String html) {
   final start = html.indexOf('<style data-memojourney-harmonization>');
   expect(start, isNot(-1), reason: 'harmonization block must be present');
@@ -35,18 +35,24 @@ String _rule(String block, String selector) {
 }
 
 void main() {
-  test('layout: body.card is a centered narrow column with padding and line-height', () {
+  test('layout: body.card fills full container width without narrow-column cap', () {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('body.card'));
-    expect(block, contains('max-width:640px'));
-    expect(block, contains('margin:16px auto'));
-    expect(block, contains('width:calc(100% - 32px)'));
-    expect(block, contains('box-sizing:border-box'));
-    expect(block, contains('padding:'));
-    expect(block, contains('line-height:1.7'));
-    expect(block, contains('font-size:17px'));
+    final bodyCard = _rule(block, 'body.card{');
+    expect(bodyCard, contains('width:100%'));
+    expect(bodyCard, contains('max-width:100%'));
+    expect(bodyCard, contains('min-height:100%'));
+    expect(bodyCard, contains('margin:0'));
+    expect(bodyCard, contains('box-sizing:border-box'));
+    expect(bodyCard, contains('padding:'));
+    expect(bodyCard, contains('line-height:1.7'));
+    expect(bodyCard, contains('font-size:17px'));
+    expect(bodyCard, contains('overflow-x:hidden'));
+    expect(bodyCard, contains('overflow-wrap:break-word'));
+    expect(block, isNot(contains('max-width:640px')));
+    expect(block, isNot(contains('width:calc(100% - 32px)')));
+    expect(block, isNot(contains('margin:16px auto')));
   });
 
   test('images do not overflow and are centered with rounded corners', () {
@@ -65,10 +71,13 @@ void main() {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('.memo-type{'));
-    expect(block, contains('padding:10px 14px'));
-    expect(block, contains('border-radius:12px'));
-    expect(block, contains('font-size:17px'));
+    final typeRule = _rule(block, '.memo-type{');
+    expect(typeRule, contains('width:100%!important'));
+    expect(typeRule, contains('max-width:100%!important'));
+    expect(typeRule, contains('padding:10px 14px'));
+    expect(typeRule, contains('border-radius:12px'));
+    expect(typeRule, contains('font-size:17px'));
+    expect(typeRule, contains('scroll-margin-bottom:24px'));
   });
 
   test('sound buttons are round icon buttons, not stretched gradient pills', () {
@@ -102,17 +111,21 @@ void main() {
     expect(block, contains('.memo-type-correct{display:block'));
   });
 
-  test('study card is a rounded shadow wrap on a tonal page', () {
+  test('interior fills native card surface without inner shadow wrap or horizontal overflow', () {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('html{background:#e7ebf0'));
-    expect(block, contains('body{background:#e7ebf0'));
-    expect(block, contains('.card{background:#eaeff4'));
-    expect(block, contains('border-radius:26px'));
-    expect(block, contains('box-shadow:$_raisedLg'));
+    final htmlRule = _rule(block, 'html{');
+    expect(htmlRule, contains('background:#eaeff4'));
+    expect(htmlRule, contains('height:100%'));
+    expect(htmlRule, contains('overflow-x:hidden'));
+    expect(_rule(block, 'body{'), contains('background:#eaeff4'));
+    expect(_rule(block, '.card{'), contains('background:#eaeff4'));
+    expect(block.contains('box-shadow:$_raisedLg'), isFalse);
     expect(block.contains('box-shadow:0 8px 24px rgba(0,0,0,0.16)'), isFalse);
-    expect(block.contains('box-shadow:$_raisedLg!important'), isFalse);
+    expect(block, contains('video,svg,iframe,canvas{max-width:100%;}'));
+    expect(block, contains('table{max-width:100%;}'));
+    expect(block, contains('pre{white-space:pre-wrap;overflow-wrap:break-word;}'));
   });
 
   test('R7: block uses new tokens and strong unification', () {
@@ -121,10 +134,10 @@ void main() {
     );
     expect(block, contains('#1b1e24'));
     expect(block, contains('#f7f9fc'));
+    expect(block, contains('#eaeff4'));
     expect(block, contains('!important'));
     expect(block.contains('linear-gradient'), isFalse);
     expect(block.contains('#1b6e66'), isFalse);
-    expect(block, contains('box-shadow:$_raisedLg'));
   });
 
   test('R7: french conjugation colors survive', () {
@@ -192,13 +205,11 @@ void main() {
     final block = _harmonizationBlock(
       Harmonization.applyTokens('<html><head></head><body class="card">x</body></html>'),
     );
-    expect(block, contains('background:#e7ebf0'));
     expect(block, contains('background:#eaeff4'));
     expect(block, contains('color:#181a20'));
-    expect(block, contains('border-radius:26px'));
     expect(block, contains('button{background:#1b1e24!important;'));
-    expect(block, contains('box-shadow:$_raisedLg'));
     expect(block.contains('linear-gradient'), isFalse);
+    expect(block.contains('max-width:640px'), isFalse);
   });
 
   test('E7: sound button is a round neumorphic button', () {
@@ -243,6 +254,9 @@ void main() {
     final box = _rule(block, '.memo-translation{');
     expect(box, contains('background:#e7ebf0!important'));
     expect(box, contains('color:#181a20!important'));
+    expect(box, contains('max-width:100%!important'));
+    expect(box, contains('box-sizing:border-box!important'));
+    expect(box, contains('overflow-wrap:break-word!important'));
     expect(box, contains('border-radius:14px!important'));
     expect(box.contains('display:'), isFalse);
   });

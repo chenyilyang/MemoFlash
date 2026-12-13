@@ -217,4 +217,33 @@ void main() {
     });
     expect(reply['status'], 'error');
   });
+
+  test('renderer emits viewport meta tag for mobile width and no zoom', () {
+    final page = CardRenderer(
+      _brokenCard,
+      note: _brokenNote,
+      noteType: _brokenNoteType,
+    );
+    final html = page.load();
+    expect(
+      html,
+      contains(
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
+        'maximum-scale=1.0, user-scalable=no">',
+      ),
+    );
+  });
+
+  test('renderer bridge shim scrolls focused memo-type input into view', () {
+    final page = CardRenderer(
+      _brokenCard,
+      note: _brokenNote,
+      noteType: _brokenNoteType,
+    );
+    final html = page.load();
+    expect(html, contains("addEventListener('focusin'"));
+    expect(html, contains("addEventListener('resize'"));
+    expect(html, contains('memo-type'));
+    expect(html, contains('scrollIntoView'));
+  });
 }

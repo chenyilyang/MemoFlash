@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide Card;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,7 +11,7 @@ import 'package:memojourney/features/stats/stats_page.dart';
 import 'package:memojourney/theme/app_theme.dart';
 
 void main() {
-  testWidgets('renders streak, points, mastered and progress',
+  testWidgets('renders streak, real 2x2 metrics and ring progress without duplicates',
       (tester) async {
     const stats = Stats(
       dayStreak: 5,
@@ -23,17 +22,31 @@ void main() {
     );
     await tester.pumpWidget(
       const MaterialApp(
-        home: StatsPage(stats: stats, dueToday: 12),
+        home: StatsPage(
+          stats: stats,
+          reviewDue: 8,
+          newCount: 4,
+          totalCards: 200,
+        ),
       ),
     );
     expect(find.text('连续天数'), findsOneWidget);
     expect(find.text('5'), findsOneWidget);
-    expect(find.text('积分'), findsOneWidget);
-    expect(find.text('42'), findsOneWidget);
     expect(find.text('已掌握'), findsOneWidget);
     expect(find.text('120'), findsOneWidget);
-    expect(find.text('今日已复习 8 张 · 待复习 12 张'), findsOneWidget);
-    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('待复习'), findsOneWidget);
+    expect(find.text('8'), findsOneWidget);
+    expect(find.text('新卡'), findsOneWidget);
+    expect(find.text('4'), findsOneWidget);
+    expect(find.text('总卡片'), findsOneWidget);
+    expect(find.text('200'), findsOneWidget);
+    expect(find.text('40%'), findsOneWidget);
+    expect(find.text('今日进度'), findsOneWidget);
+
+    expect(find.text('积分'), findsNothing);
+    expect(find.text('今日已复习'), findsNothing);
+    expect(find.textContaining('今日已复习 8 张'), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
   });
 
   testWidgets('empty day shows zero progress', (tester) async {
@@ -47,10 +60,9 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: StatsPage(stats: stats)),
     );
-    expect(find.text('今日已复习 0 张 · 待复习 0 张'), findsOneWidget);
-    final bar =
-        tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
-    expect(bar.value, 0.0);
+    expect(find.text('0%'), findsOneWidget);
+    expect(find.text('今日进度'), findsOneWidget);
+    expect(find.text('0'), findsNWidgets(4));
   });
 
   group('Task R4: bare figures, honest zeros/dashes', () {
@@ -74,7 +86,7 @@ void main() {
       final zero = tester.widget<Text>(find.text('0').first);
       expect(zero.style?.fontWeight, FontWeight.w400);
       expect(zero.style?.fontFeatures,
-          contains(FontFeature.tabularFigures()));
+          contains(const FontFeature.tabularFigures()));
     });
 
     testWidgets('missing data renders as a grey dash, not zero',
@@ -133,9 +145,13 @@ void main() {
         await tester.pumpWidget(
           const MaterialApp(home: StatsPageLoader()),
         );
-        await pumpUntil(tester, find.text('今日已复习 0 张 · 待复习 0 张'));
+        await pumpUntil(tester, find.text('总卡片'));
       });
-      expect(find.text('今日已复习 0 张 · 待复习 0 张'), findsOneWidget);
+      expect(find.text('待复习'), findsOneWidget);
+      expect(find.text('新卡'), findsOneWidget);
+      expect(find.text('已掌握'), findsOneWidget);
+      expect(find.text('总卡片'), findsOneWidget);
+      expect(find.text('0'), findsNWidgets(4));
       expect(find.textContaining('Exception'), findsNothing);
       expect(find.textContaining('code 14'), findsNothing);
     });
@@ -159,12 +175,12 @@ void main() {
       blocked.deleteSync();
       await tester.runAsync(() async {
         await tester.tap(find.text('重试'));
-        await pumpUntil(tester, find.text('今日已复习 0 张 · 待复习 0 张'));
+        await pumpUntil(tester, find.text('总卡片'));
       });
-      expect(find.text('今日已复习 0 张 · 待复习 0 张'), findsOneWidget);
+      expect(find.text('总卡片'), findsOneWidget);
     });
 
-    testWidgets('refreshSignal reloads stats after a store change',
+    testWidgets('refreshSignal reloads stats and separates reviewDue from newCount',
         (tester) async {
       final docsDir = await freshDocsDir('stats-refresh');
       mockDocsDir(docsDir.path);
@@ -173,7 +189,7 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(home: StatsPageLoader(refreshSignal: signal)),
         );
-        await pumpUntil(tester, find.text('今日已复习 0 张 · 待复习 0 张'));
+        await pumpUntil(tester, find.text('总卡片'));
         final storeDir = Directory('${docsDir.path}/memojourney')
           ..createSync(recursive: true);
         final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
@@ -181,11 +197,29 @@ void main() {
         await CardRepository(db).insert(const Card(
           id: 1, nid: 1, did: 1, ord: 0, due: 0, ivl: 0, type: 0, queue: 0,
         ));
+        await CardRepository(db).insert(const Card(
+          id: 2, nid: 2, did: 1, ord: 0, due: 0, ivl: 1, type: 2, queue: 2,
+        ));
         await db.close();
         signal.value++;
-        await pumpUntil(tester, find.text('今日已复习 0 张 · 待复习 1 张'));
+        await pumpUntil(tester, find.text('2'));
       });
-      expect(find.text('今日已复习 0 张 · 待复习 1 张'), findsOneWidget);
+      // reviewDue = 1, newCount = 1, mastered = 0, totalCards = 2
+      String tileValue(String label) {
+        final tile = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(Container),
+        ).first;
+        final texts = tester.widgetList<Text>(
+          find.descendant(of: tile, matching: find.byType(Text)),
+        );
+        return texts.first.data!;
+      }
+
+      expect(tileValue('待复习'), '1');
+      expect(tileValue('新卡'), '1');
+      expect(tileValue('已掌握'), '0');
+      expect(tileValue('总卡片'), '2');
     });
   });
 
@@ -205,10 +239,16 @@ void main() {
       totalReviews: 0,
     );
 
-    testWidgets('streak renders 46px w900 tabular', (tester) async {
+    testWidgets('streak renders 46px w900 tabular in hairline hero card',
+        (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: StatsPage(stats: sampleStats, dueToday: 12),
+          home: StatsPage(
+            stats: sampleStats,
+            reviewDue: 8,
+            newCount: 4,
+            totalCards: 200,
+          ),
         ),
       );
       final streak = tester.widget<Text>(find.text('5'));
@@ -218,12 +258,30 @@ void main() {
         streak.style?.fontFeatures,
         contains(const FontFeature.tabularFigures()),
       );
+
+      final heroCard = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('连续天数'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final heroDec = heroCard.decoration! as BoxDecoration;
+      expect(heroDec.color, AppTheme.card);
+      expect(heroDec.borderRadius, BorderRadius.circular(AppTheme.cardRadius));
+      expect(heroDec.border, Border.all(color: AppTheme.hairline));
+      expect(heroDec.boxShadow, AppTheme.raisedLg);
     });
 
-    testWidgets('ring shows progress', (tester) async {
+    testWidgets('ring shows progress with hairline border and raisedSm shadow',
+        (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: StatsPage(stats: sampleStats, dueToday: 12),
+          home: StatsPage(
+            stats: sampleStats,
+            reviewDue: 7,
+            newCount: 5,
+            totalCards: 200,
+          ),
         ),
       );
       final rings = tester
@@ -240,53 +298,65 @@ void main() {
       );
       expect(fillRings, hasLength(1));
       expect(find.text('40%'), findsOneWidget);
+
+      final ringContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('40%'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final ringDec = ringContainer.decoration! as BoxDecoration;
+      expect(ringDec.shape, BoxShape.circle);
+      expect(ringDec.border, Border.all(color: AppTheme.hairline));
+      expect(ringDec.boxShadow, AppTheme.raisedSm);
     });
 
-    testWidgets('2x2 data boxes', (tester) async {
+    testWidgets('2x2 data boxes match DeckHome compact left-aligned hairline tiles',
+        (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: StatsPage(stats: sampleStats, dueToday: 12),
+          home: StatsPage(
+            stats: sampleStats,
+            reviewDue: 7,
+            newCount: 5,
+            totalCards: 200,
+          ),
         ),
       );
-      expect(find.text('积分'), findsOneWidget);
-      expect(find.text('已掌握'), findsOneWidget);
-      expect(find.text('今日已复习'), findsOneWidget);
       expect(find.text('待复习'), findsOneWidget);
+      expect(find.text('新卡'), findsOneWidget);
+      expect(find.text('已掌握'), findsOneWidget);
+      expect(find.text('总卡片'), findsOneWidget);
 
-      final dataBoxes =
-          tester.widgetList<Container>(find.byType(Container)).where((c) {
-        final decoration = c.decoration;
-        return decoration is BoxDecoration &&
-            decoration.color == AppTheme.card &&
-            listEquals(decoration.boxShadow, AppTheme.raisedSm);
-      });
-      expect(dataBoxes, hasLength(4));
-    });
+      for (final label in const ['待复习', '新卡', '已掌握', '总卡片']) {
+        final tileFinder = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(Container),
+        ).first;
+        final tileContainer = tester.widget<Container>(tileFinder);
+        final decoration = tileContainer.decoration! as BoxDecoration;
+        expect(decoration.color, AppTheme.card);
+        expect(
+          decoration.borderRadius,
+          BorderRadius.circular(AppTheme.panelRadius),
+        );
+        expect(decoration.border, Border.all(color: AppTheme.hairline));
+        expect(decoration.boxShadow, AppTheme.raisedSm);
 
-    testWidgets('progress bar restyled', (tester) async {
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: StatsPage(stats: sampleStats, dueToday: 12),
-        ),
-      );
-      final bar = tester.widget<LinearProgressIndicator>(
-        find.byType(LinearProgressIndicator),
-      );
-      expect(bar.valueColor?.value, AppTheme.ink800);
-
-      final insetTracks =
-          tester.widgetList<Container>(find.byType(Container)).where((c) {
-        final decoration = c.decoration;
-        return decoration is BoxDecoration &&
-            listEquals(decoration.boxShadow, AppTheme.insetSm);
-      });
-      expect(insetTracks, hasLength(1));
+        final col = tester.widget<Column>(
+          find.descendant(of: tileFinder, matching: find.byType(Column)),
+        );
+        expect(col.crossAxisAlignment, CrossAxisAlignment.start);
+        final firstText = col.children.first as Text;
+        expect(firstText.data, isNot(label));
+        expect(firstText.style?.fontWeight, FontWeight.w400);
+      }
     });
 
     testWidgets('dash case', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: StatsPage(stats: zeroStats, dueToday: 0),
+          home: StatsPage(stats: zeroStats),
         ),
       );
       final dash = tester.widget<Text>(find.text('—'));
@@ -299,7 +369,7 @@ void main() {
     testWidgets('grid values stay regular-weight tabular', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: StatsPage(stats: zeroStats, dueToday: 0),
+          home: StatsPage(stats: zeroStats),
         ),
       );
       final zero = tester.widget<Text>(find.text('0').first);

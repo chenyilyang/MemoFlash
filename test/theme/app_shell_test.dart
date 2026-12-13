@@ -67,7 +67,8 @@ void main() {
     expect(reviewVisible.value, isFalse);
   });
 
-  testWidgets('top bar is flat with surface background', (tester) async {
+  testWidgets('top bar is flat with surface background and compact height',
+      (tester) async {
     await tester.pumpWidget(
       const MaterialApp(
         home: AppShell(tabs: _testTabs),
@@ -77,6 +78,66 @@ void main() {
     expect(appBar.elevation, 0.0);
     expect(appBar.backgroundColor, AppTheme.surface);
     expect(appBar.scrolledUnderElevation, 0.0);
+    expect(appBar.toolbarHeight, 42.0);
+  });
+
+  testWidgets(
+      'active capsule stays inside bottom bar and aligns across all five tabs with safe area',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      const MediaQuery(
+        data: MediaQueryData(
+          size: Size(390, 844),
+          padding: EdgeInsets.only(top: 59, bottom: 34),
+        ),
+        child: MaterialApp(
+          home: AppShell(tabs: _testTabs),
+        ),
+      ),
+    );
+
+    final navBarFinder = find.byType(NavigationBar);
+    final outerBarFinder = find
+        .ancestor(of: navBarFinder, matching: find.byType(Container))
+        .first;
+    final capsuleTops = <double>[];
+
+    for (var i = 0; i < AppShell.tabLabels.length; i++) {
+      await tester.tap(find.text(AppShell.tabLabels[i]).last);
+      await tester.pumpAndSettle();
+
+      final barRect = tester.getRect(outerBarFinder);
+      final activeIconFinder = find.descendant(
+        of: navBarFinder,
+        matching: find.byIcon(AppShell.tabIcons[i]),
+      );
+      Container? activeCapsule;
+      tester.element(activeIconFinder).visitAncestorElements((element) {
+        final widget = element.widget;
+        if (widget is NavigationBar) return false;
+        if (widget is Container && widget.decoration is BoxDecoration) {
+          activeCapsule = widget;
+          return false;
+        }
+        return true;
+      });
+      expect(activeCapsule, isNotNull);
+      final capsuleRect = tester.getRect(find.byWidget(activeCapsule!));
+      expect(capsuleRect.width, closeTo(56.0, 0.01));
+      expect(capsuleRect.height, closeTo(32.0, 0.01));
+      expect(capsuleRect.top, greaterThanOrEqualTo(barRect.top + 8.0 - 0.01));
+      expect(capsuleRect.bottom, lessThanOrEqualTo(barRect.bottom + 0.01));
+      expect(capsuleRect.left, greaterThanOrEqualTo(8.0 - 0.01));
+      expect(capsuleRect.right, lessThanOrEqualTo(390.0 - 8.0 + 0.01));
+      capsuleTops.add(capsuleRect.top);
+    }
+
+    for (final top in capsuleTops) {
+      expect(top, closeTo(capsuleTops.first, 0.01));
+    }
   });
 
   testWidgets(

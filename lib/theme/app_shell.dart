@@ -56,6 +56,7 @@ class _AppShellState extends State<AppShell> {
       backgroundColor: AppTheme.surface,
       appBar: AppBar(
         title: Text(AppShell.tabLabels[_index]),
+        toolbarHeight: 42.0,
         backgroundColor: AppTheme.surface,
         foregroundColor: AppTheme.ink900,
         elevation: 0.0,
@@ -63,7 +64,7 @@ class _AppShellState extends State<AppShell> {
       ),
       body: IndexedStack(index: _index, children: widget.tabs),
       bottomNavigationBar: Container(
-        height: 76.0,
+        padding: const EdgeInsets.fromLTRB(8.0, 8.0, 8.0, 0.0),
         decoration: const BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
@@ -124,9 +125,15 @@ class _AppShellState extends State<AppShell> {
                           color: AppTheme.ink900,
                         ),
                       )
-                    : Icon(
-                        AppShell.tabIcons[i],
-                        color: AppTheme.ink400,
+                    : SizedBox(
+                        width: 56.0,
+                        height: 32.0,
+                        child: Center(
+                          child: Icon(
+                            AppShell.tabIcons[i],
+                            color: AppTheme.ink400,
+                          ),
+                        ),
                       ),
                 label: AppShell.tabLabels[i],
               ),

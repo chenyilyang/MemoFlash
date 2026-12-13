@@ -154,7 +154,7 @@ class _ImportPageState extends State<ImportPage> {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
       children: [
         switch (_state) {
           _ImportState.idle => _idleBody(),
@@ -170,29 +170,32 @@ class _ImportPageState extends State<ImportPage> {
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: AppTheme.insetMd,
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: AppTheme.raisedLg,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Text(
             '从 .apkg 文件导入牌组',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 8),
-          const Text('支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。'),
-          const SizedBox(height: 24),
-          const Text(
-            '牌组文件',
             style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
               color: AppTheme.ink900,
             ),
           ),
           const SizedBox(height: 8),
+          const Text(
+            '支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。',
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.5,
+              color: AppTheme.ink500,
+            ),
+          ),
+          const SizedBox(height: 20),
           _pickButton(),
         ],
       ),
@@ -203,9 +206,10 @@ class _ImportPageState extends State<ImportPage> {
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
-        boxShadow: AppTheme.insetMd,
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: AppTheme.raisedMd,
       ),
       child: Column(
         children: [
@@ -228,9 +232,9 @@ class _ImportPageState extends State<ImportPage> {
           alignment: Alignment.centerLeft,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            decoration: BoxDecoration(
+            decoration: const ShapeDecoration(
               color: AppTheme.ink900,
-              borderRadius: BorderRadius.circular(999),
+              shape: StadiumBorder(),
             ),
             child: const Text(
               '导入完成',
@@ -280,20 +284,33 @@ class _ImportPageState extends State<ImportPage> {
   }
 
   Widget _metricCell(String label, {bool highlightLeft = false}) {
-    return Container(
-      alignment: Alignment.centerLeft,
+    final inner = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: AppTheme.insetSm,
-        border: highlightLeft
-            ? const Border(
-                left: BorderSide(color: AppTheme.ink800, width: 3),
-              )
-            : null,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Text(label, style: AppTheme.tabularFigure()),
       ),
-      child: Text(label, style: AppTheme.tabularFigure()),
+    );
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.hairline),
+        boxShadow: AppTheme.raisedSm,
+      ),
+      child: highlightLeft
+          ? ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  border: Border(
+                    left: BorderSide(color: AppTheme.ink800, width: 3),
+                  ),
+                ),
+                child: inner,
+              ),
+            )
+          : inner,
     );
   }
 
@@ -302,26 +319,37 @@ class _ImportPageState extends State<ImportPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
-          padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: AppTheme.surface,
-            borderRadius: BorderRadius.circular(15),
-            boxShadow: AppTheme.insetSm,
-            border: const Border(
-              left: BorderSide(color: AppTheme.ink800, width: 3),
-            ),
+            color: AppTheme.card,
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+            border: Border.all(color: AppTheme.hairline),
+            boxShadow: AppTheme.raisedMd,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '导入失败',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+            child: DecoratedBox(
+              decoration: const BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: AppTheme.ink800, width: 3),
+                ),
               ),
-              const SizedBox(height: 12),
-              Text(_error ?? '未知原因'),
-              const Text('未导入任何内容，原有牌组不受影响。'),
-            ],
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '导入失败',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(_error ?? '未知原因'),
+                    const Text('未导入任何内容，原有牌组不受影响。'),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
         const SizedBox(height: 24),
@@ -347,13 +375,14 @@ class _ImportPageState extends State<ImportPage> {
           height: 40,
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(horizontal: 24),
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             gradient: AppTheme.primaryButtonGradient,
-            border: Border.all(color: AppTheme.primaryButtonBorder),
-            borderRadius: BorderRadius.circular(999),
-            boxShadow: pressed
+            shape: const StadiumBorder(
+              side: BorderSide(color: AppTheme.primaryButtonBorder),
+            ),
+            shadows: pressed
                 ? AppTheme.primaryPressedShadow
-                : AppTheme.raisedSm,
+                : AppTheme.primaryButtonShadow,
           ),
           child: const Text(
             '选择 .apkg 文件',

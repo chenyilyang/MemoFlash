@@ -214,8 +214,8 @@ void main() {
       final finder = find.byWidgetPredicate(
         (w) =>
             w is Container &&
-            w.decoration is BoxDecoration &&
-            (w.decoration as BoxDecoration).gradient ==
+            w.decoration is ShapeDecoration &&
+            (w.decoration as ShapeDecoration).gradient ==
                 AppTheme.primaryButtonGradient,
       );
       expect(finder, findsOneWidget);
@@ -232,31 +232,28 @@ void main() {
       return tester.getSize(finder).height;
     }
 
-    testWidgets('label sits above the pick control', (tester) async {
+    testWidgets('description sits above pick control without redundant label',
+        (tester) async {
       final db = AnkiDatabase(InMemoryDatabaseBackend());
       addTearDown(() => db.close());
       await tester.pumpWidget(
         _page(pickFile: _pickNothing, db: db, mediaDir: mediaDir),
       );
       await tester.pumpAndSettle();
-      final labelFinder = find.text('牌组文件');
-      expect(labelFinder, findsOneWidget);
-      final label = tester.widget<Text>(labelFinder);
-      expect(label.style?.fontSize, 14.0);
-      expect(label.style?.fontWeight, FontWeight.w500);
-      final labelBottom = tester.getBottomLeft(labelFinder).dy;
+      expect(find.text('牌组文件'), findsNothing);
+      final descFinder = find.text('支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。');
+      expect(descFinder, findsOneWidget);
+      final descBottom = tester.getBottomLeft(descFinder).dy;
       final controlTop = tester.getTopLeft(
         find.byWidgetPredicate(
           (w) =>
               w is Container &&
-              w.decoration is BoxDecoration &&
-              (w.decoration as BoxDecoration).gradient ==
+              w.decoration is ShapeDecoration &&
+              (w.decoration as ShapeDecoration).gradient ==
                   AppTheme.primaryButtonGradient,
         ),
       ).dy;
-      final gap = controlTop - labelBottom;
-      expect(gap, greaterThanOrEqualTo(8.0));
-      expect(gap, lessThanOrEqualTo(10.0));
+      expect(controlTop, greaterThan(descBottom));
     });
 
     testWidgets('all controls share one 40px height', (tester) async {
@@ -321,8 +318,8 @@ void main() {
       return find.byWidgetPredicate(
         (w) =>
             w is Container &&
-            w.decoration is BoxDecoration &&
-            (w.decoration as BoxDecoration).gradient ==
+            w.decoration is ShapeDecoration &&
+            (w.decoration as ShapeDecoration).gradient ==
                 AppTheme.primaryButtonGradient,
       );
     }
@@ -336,7 +333,7 @@ void main() {
     }
 
     testWidgets(
-      'idle drop card uses surface inset container wrapping pick button',
+      'idle card uses card surface with hairline border and raisedLg shadow',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -349,9 +346,10 @@ void main() {
           if (w is! Container) return false;
           final d = w.decoration;
           return d is BoxDecoration &&
-              d.borderRadius == BorderRadius.circular(24) &&
-              d.boxShadow == AppTheme.insetMd &&
-              d.color == AppTheme.surface;
+              d.borderRadius == BorderRadius.circular(AppTheme.cardRadius) &&
+              d.border == Border.all(color: AppTheme.hairline) &&
+              d.boxShadow == AppTheme.raisedLg &&
+              d.color == AppTheme.card;
         });
         expect(dropCardFinder, findsOneWidget);
         expect(
@@ -365,7 +363,7 @@ void main() {
     );
 
     testWidgets(
-      'pick button is 40px dark gradient pill with border and light text',
+      'pick button is 40px dark gradient stadium pill with border, primaryButtonShadow and light text',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -378,17 +376,15 @@ void main() {
         expect(buttonFinder, findsOneWidget);
 
         final container = tester.widget<Container>(buttonFinder);
-        final decoration = container.decoration! as BoxDecoration;
-        expect(decoration.borderRadius, BorderRadius.circular(999));
+        final decoration = container.decoration! as ShapeDecoration;
+        expect(
+          decoration.shape,
+          const StadiumBorder(
+            side: BorderSide(color: AppTheme.primaryButtonBorder),
+          ),
+        );
+        expect(decoration.shadows, AppTheme.primaryButtonShadow);
         expect(tester.getSize(buttonFinder).height, 40.0);
-
-        final border = decoration.border;
-        expect(border, isA<Border>());
-        final boxBorder = border! as Border;
-        expect(boxBorder.isUniform, isTrue);
-        expect(boxBorder.top.style, BorderStyle.solid);
-        expect(boxBorder.top.width, greaterThan(0));
-        expect(boxBorder.top.color, AppTheme.primaryButtonBorder);
 
         final textFinder = find.descendant(
           of: buttonFinder,
@@ -403,7 +399,7 @@ void main() {
     );
 
     testWidgets(
-      'progress panel wraps spinner in insetMd container with panelRadius',
+      'progress panel wraps spinner in raisedMd card container with hairline border',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -427,8 +423,10 @@ void main() {
           hasProgressPanel = ancestors.any((c) {
             final d = c.decoration;
             return d is BoxDecoration &&
-                d.boxShadow == AppTheme.insetMd &&
-                d.borderRadius == BorderRadius.circular(AppTheme.panelRadius);
+                d.color == AppTheme.card &&
+                d.border == Border.all(color: AppTheme.hairline) &&
+                d.boxShadow == AppTheme.raisedMd &&
+                d.borderRadius == BorderRadius.circular(AppTheme.cardRadius);
           });
 
           await _waitForImportEnd(tester);
@@ -439,7 +437,7 @@ void main() {
     );
 
     testWidgets(
-      'success status capsule uses ink900 pill with primaryButtonText',
+      'success status capsule uses ink900 StadiumBorder pill with primaryButtonText',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -459,9 +457,9 @@ void main() {
         );
         final hasStatusPill = ancestors.any((c) {
           final d = c.decoration;
-          return d is BoxDecoration &&
+          return d is ShapeDecoration &&
               d.color == AppTheme.ink900 &&
-              d.borderRadius == BorderRadius.circular(999);
+              d.shape == const StadiumBorder();
         });
         expect(hasStatusPill, isTrue);
         expect(
@@ -472,7 +470,7 @@ void main() {
     );
 
     testWidgets(
-      'report metric cells wrap all seven metrics in insetSm containers',
+      'report metric cells wrap all seven metrics in raisedSm hairline card containers',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -499,11 +497,14 @@ void main() {
           final ancestors = tester.widgetList<Container>(
             find.ancestor(of: textFinder, matching: find.byType(Container)),
           );
-          final hasInsetCell = ancestors.any((c) {
+          final hasCardCell = ancestors.any((c) {
             final d = c.decoration;
-            return d is BoxDecoration && d.boxShadow == AppTheme.insetSm;
+            return d is BoxDecoration &&
+                d.color == AppTheme.card &&
+                d.border == Border.all(color: AppTheme.hairline) &&
+                d.boxShadow == AppTheme.raisedSm;
           });
-          expect(hasInsetCell, isTrue, reason: 'Expected insetSm cell for $label');
+          expect(hasCardCell, isTrue, reason: 'Expected raisedSm card cell for $label');
         }
       },
     );
@@ -528,12 +529,15 @@ void main() {
 
         final missingOneFinder = find.text('缺失媒体 1 个');
         expect(missingOneFinder, findsOneWidget);
-        final missingOneAncestors = tester.widgetList<Container>(
-          find.ancestor(of: missingOneFinder, matching: find.byType(Container)),
+        final missingOneDecorated = tester.widgetList<DecoratedBox>(
+          find.ancestor(
+            of: missingOneFinder,
+            matching: find.byType(DecoratedBox),
+          ),
         );
         expect(
-          missingOneAncestors.any((c) {
-            final d = c.decoration;
+          missingOneDecorated.any((box) {
+            final d = box.decoration;
             return d is BoxDecoration && hasNoticeLeftBorder(d);
           }),
           isTrue,
@@ -556,12 +560,15 @@ void main() {
 
         final missingZeroFinder = find.text('缺失媒体 0 个');
         expect(missingZeroFinder, findsOneWidget);
-        final missingZeroAncestors = tester.widgetList<Container>(
-          find.ancestor(of: missingZeroFinder, matching: find.byType(Container)),
+        final missingZeroDecorated = tester.widgetList<DecoratedBox>(
+          find.ancestor(
+            of: missingZeroFinder,
+            matching: find.byType(DecoratedBox),
+          ),
         );
         expect(
-          missingZeroAncestors.any((c) {
-            final d = c.decoration;
+          missingZeroDecorated.any((box) {
+            final d = box.decoration;
             return d is BoxDecoration && hasNoticeLeftBorder(d);
           }),
           isFalse,
@@ -570,7 +577,7 @@ void main() {
     );
 
     testWidgets(
-      'error notice row shows left ink800 border, insetSm shadow, reason, and safety line',
+      'error notice card shows left ink800 border, hairline border, raisedMd shadow, reason, and safety line',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -588,13 +595,23 @@ void main() {
         final ancestors = tester.widgetList<Container>(
           find.ancestor(of: errorFinder, matching: find.byType(Container)),
         );
-        final hasNoticeRow = ancestors.any((c) {
+        final hasCardShell = ancestors.any((c) {
           final d = c.decoration;
           return d is BoxDecoration &&
-              hasNoticeLeftBorder(d) &&
-              d.boxShadow == AppTheme.insetSm;
+              d.color == AppTheme.card &&
+              d.border == Border.all(color: AppTheme.hairline) &&
+              d.boxShadow == AppTheme.raisedMd;
         });
-        expect(hasNoticeRow, isTrue);
+        expect(hasCardShell, isTrue);
+
+        final decoratedAncestors = tester.widgetList<DecoratedBox>(
+          find.ancestor(of: errorFinder, matching: find.byType(DecoratedBox)),
+        );
+        final hasLeftBar = decoratedAncestors.any((box) {
+          final d = box.decoration;
+          return d is BoxDecoration && hasNoticeLeftBorder(d);
+        });
+        expect(hasLeftBar, isTrue);
 
         expect(find.text('未导入任何内容，原有牌组不受影响。'), findsOneWidget);
 
@@ -616,7 +633,8 @@ void main() {
       },
     );
 
-    testWidgets('label uses ink900 14px w500', (tester) async {
+    testWidgets('description uses ink500 13.5px and omits redundant 牌组文件 label',
+        (tester) async {
       final db = AnkiDatabase(InMemoryDatabaseBackend());
       addTearDown(() => db.close());
       await tester.pumpWidget(
@@ -624,12 +642,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final labelFinder = find.text('牌组文件');
-      expect(labelFinder, findsOneWidget);
-      final label = tester.widget<Text>(labelFinder);
-      expect(label.style?.color, AppTheme.ink900);
-      expect(label.style?.fontSize, 14.0);
-      expect(label.style?.fontWeight, FontWeight.w500);
+      expect(find.text('牌组文件'), findsNothing);
+      final descFinder = find.text('支持 .apkg（anki2 / anki21 / anki21b），导入内容、媒体与学习进度。');
+      expect(descFinder, findsOneWidget);
+      final desc = tester.widget<Text>(descFinder);
+      expect(desc.style?.color, AppTheme.ink500);
+      expect(desc.style?.fontSize, 13.5);
     });
   });
 }

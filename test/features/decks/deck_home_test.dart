@@ -181,6 +181,7 @@ void main() {
       expect(progress.total, 7);
       expect(progress.due, 5);
       expect(progress.newCount, 1);
+      expect(progress.reviewDue, 4);
       expect(progress.progress, closeTo(2 / 7, 0.001));
     });
 
@@ -333,20 +334,24 @@ void main() {
     // Greeting due = sum of deck dues.
     Widget deckHomeWithDue(int due) {
       return MaterialApp(
-        home: DeckHome(decks: [summary(1, 'GRE', due + 10, due)]),
+        home: DeckHome(
+          decks: [summary(1, 'GRE', due + 10, due)],
+          now: DateTime(2026, 12, 12, 8, 30),
+        ),
       );
     }
 
     // Queue params are decoupled from the decks (RUL-4): the
     // greeting due count (15) stays distinct from the queue
     // remaining (42), so find.text('42') is unique to the queue
-    // track. Tiles (15 / 3 / 1 / 15) never equal 26 or 42 either.
+    // track. Tiles (12 / 3 / 1 / 0) never equal 26 or 42 either.
     Widget deckHomeWithQueue({required int reviewed, required int total}) {
       return MaterialApp(
         home: DeckHome(
           decks: [summary(1, 'GRE', 30, 15, 3)],
           queueReviewed: reviewed,
           queueTotal: total,
+          now: DateTime(2026, 12, 12, 8, 30),
         ),
       );
     }
@@ -364,6 +369,43 @@ void main() {
     });
   });
 
+  group('local-time greeting', () {
+    test('greetingForTime maps all five time bands and boundaries', () {
+      expect(greetingForTime(DateTime(2026, 12, 12, 0, 0)), '夜深了');
+      expect(greetingForTime(DateTime(2026, 12, 12, 4, 59)), '夜深了');
+      expect(greetingForTime(DateTime(2026, 12, 12, 5, 0)), '早上好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 10, 59)), '早上好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 11, 0)), '中午好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 12, 59)), '中午好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 13, 0)), '下午好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 17, 59)), '下午好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 18, 0)), '晚上好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 22, 59)), '晚上好');
+      expect(greetingForTime(DateTime(2026, 12, 12, 23, 0)), '夜深了');
+      expect(greetingForTime(DateTime(2026, 12, 12, 23, 59)), '夜深了');
+    });
+
+    testWidgets('DeckHome displays greeting for the provided local time',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'GRE'),
+                total: 20,
+                due: 5,
+              ),
+            ],
+            now: DateTime(2026, 12, 12, 23, 30),
+          ),
+        ),
+      );
+      expect(find.text('夜深了'), findsOneWidget);
+      expect(find.text('早上好'), findsNothing);
+    });
+  });
+
   group('Draft E (E2): hero card, count tiles, start review button', () {
     testWidgets(
         'hero title shows due count with heroTitle style and keeps greeting eyebrow',
@@ -378,6 +420,7 @@ void main() {
                 due: 42,
               ),
             ],
+            now: DateTime(2026, 12, 12, 8, 30),
           ),
         ),
       );
@@ -388,7 +431,8 @@ void main() {
       expect(titleText.style, AppTheme.heroTitle);
     });
 
-    testWidgets('four count tiles show distinct values and inset styling',
+    testWidgets(
+        'four count tiles show due/new/top-level-decks/reviewedToday and raised card styling',
         (tester) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -397,24 +441,32 @@ void main() {
               DeckProgress(
                 deck: Deck(id: 1, name: 'D1'),
                 total: 10,
-                due: 4,
+                due: 6,
                 newCount: 2,
               ),
               DeckProgress(
-                deck: Deck(id: 2, name: 'D2'),
-                total: 15,
-                due: 3,
-                newCount: 4,
-              ),
-              DeckProgress(
-                deck: Deck(id: 3, name: 'D3'),
-                total: 20,
+                deck: Deck(id: 2, name: 'D1::Sub1'),
+                total: 12,
                 due: 5,
                 newCount: 1,
               ),
+              DeckProgress(
+                deck: Deck(id: 3, name: 'D2'),
+                total: 15,
+                due: 7,
+                newCount: 4,
+              ),
+              DeckProgress(
+                deck: Deck(id: 4, name: 'D3::SubA'),
+                total: 20,
+                due: 6,
+                newCount: 1,
+              ),
             ],
+            reviewedToday: 33,
             queueReviewed: 50,
             queueTotal: 110,
+            now: DateTime(2026, 12, 12, 14, 0),
           ),
         ),
       );
@@ -423,10 +475,16 @@ void main() {
       expect(find.text('牌组'), findsOneWidget);
       expect(find.text('已完成'), findsOneWidget);
 
-      expect(find.text('12'), findsOneWidget);
-      expect(find.text('7'), findsOneWidget);
+      // reviewDue = (6-2) + (5-1) + (7-4) + (6-1) = 4 + 4 + 3 + 5 = 16
+      // newCount = 2 + 1 + 4 + 1 = 8
+      // top-level decks = 3 (D1, D2, D3; D1::Sub1 is not a top-level deck)
+      // done = reviewedToday = 33
+      // hero title = 16 + 8 = 24
+      expect(find.text('16'), findsOneWidget);
+      expect(find.text('8'), findsOneWidget);
       expect(find.text('3'), findsOneWidget);
       expect(find.text('33'), findsOneWidget);
+      expect(find.text('今天有 24 张待复习'), findsOneWidget);
 
       final tileContainer = tester.widget<Container>(
         find.ancestor(
@@ -436,9 +494,111 @@ void main() {
       );
       final decoration = tileContainer.decoration as BoxDecoration?;
       expect(decoration, isNotNull);
-      expect(decoration!.color, AppTheme.surface);
-      expect(decoration.borderRadius, BorderRadius.circular(AppTheme.panelRadius));
-      expect(decoration.boxShadow, AppTheme.insetSm);
+      expect(decoration!.color, AppTheme.card);
+      expect(
+        decoration.borderRadius,
+        BorderRadius.circular(AppTheme.panelRadius),
+      );
+      expect(decoration.border, Border.all(color: AppTheme.hairline));
+      expect(decoration.boxShadow, AppTheme.raisedSm);
+    });
+
+    testWidgets(
+        'create deck button is outline secondary pill while start review stays dark primary pill',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DeckHome(
+            decks: [
+              DeckProgress(
+                deck: Deck(id: 1, name: 'GRE'),
+                total: 20,
+                due: 5,
+              ),
+            ],
+            now: DateTime(2026, 12, 12, 9, 0),
+          ),
+        ),
+      );
+
+      final createText = tester.widget<Text>(find.text('新建牌组'));
+      expect(createText.style?.color, AppTheme.ink900);
+      final createContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('新建牌组'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final createDec = createContainer.decoration! as BoxDecoration;
+      expect(createDec.color, Colors.transparent);
+      expect(createDec.gradient, isNull);
+      expect(
+        createDec.border,
+        Border.all(color: AppTheme.outlineButtonBorder, width: 1.25),
+      );
+      expect(createDec.borderRadius, BorderRadius.circular(AppTheme.controlRadius));
+
+      final reviewText = tester.widget<Text>(find.text('开始复习'));
+      expect(reviewText.style?.color, AppTheme.primaryButtonText);
+      final reviewContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('开始复习'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final reviewDec = reviewContainer.decoration! as BoxDecoration;
+      expect(reviewDec.gradient, AppTheme.primaryButtonGradient);
+    });
+
+    testWidgets('DeckProgressBar enforces min width for tiny positive ratios',
+        (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 300,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DeckProgressBar(key: Key('zero'), value: 0.0),
+                    DeckProgressBar(key: Key('tiny'), value: 3 / 600),
+                    DeckProgressBar(key: Key('half'), value: 0.5),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final zeroBar = find.byKey(const Key('zero'));
+      expect(
+        find.descendant(of: zeroBar, matching: find.byType(Container)),
+        findsOneWidget,
+      );
+
+      final tinyBar = find.byKey(const Key('tiny'));
+      final tinyContainers = find.descendant(
+        of: tinyBar,
+        matching: find.byType(Container),
+      );
+      expect(tinyContainers, findsNWidgets(2));
+      final tinyFillRect = tester.getRect(tinyContainers.last);
+      expect(tinyFillRect.width, greaterThanOrEqualTo(8.0));
+      final tinyFillWidget = tester.widget<Container>(tinyContainers.last);
+      final tinyFillDec = tinyFillWidget.decoration! as BoxDecoration;
+      expect(
+        tinyFillDec.borderRadius,
+        BorderRadius.circular(AppTheme.controlRadius),
+      );
+
+      final halfBar = find.byKey(const Key('half'));
+      final halfContainers = find.descendant(
+        of: halfBar,
+        matching: find.byType(Container),
+      );
+      expect(tester.getRect(halfContainers.last).width, closeTo(150.0, 0.1));
     });
 
     testWidgets('start review button opens first deck with due > 0 when due > 0',
@@ -828,6 +988,47 @@ void main() {
       });
       expect(closed, 1);
       expect(find.text('Test'), findsOneWidget);
+    });
+
+    testWidgets('DeckHomeLoader counts today revlogs in 已完成 tile',
+        (tester) async {
+      final docsDir = await freshDocsDir('home-revlogs');
+      mockDocsDir(docsDir.path);
+      final now = DateTime.now();
+      final todayStart = DateTime(now.year, now.month, now.day);
+      final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+      await tester.runAsync(() async {
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 1, name: 'Test'));
+        await CardRepository(db).insert(const Card(
+          id: 1, nid: 1, did: 1, ord: 0, due: 0, ivl: 0, type: 0, queue: 0,
+        ));
+        await CardRepository(db).insert(const Card(
+          id: 2, nid: 2, did: 1, ord: 0, due: 100, ivl: 10, type: 2, queue: 2,
+        ));
+        await RevlogRepository(db).insert(
+          Revlog(id: todayStart.millisecondsSinceEpoch + 1000, cid: 1, ease: 3, ivl: 1),
+        );
+        await RevlogRepository(db).insert(
+          Revlog(id: todayStart.millisecondsSinceEpoch + 2000, cid: 2, ease: 3, ivl: 10),
+        );
+        await RevlogRepository(db).insert(
+          Revlog(id: yesterdayStart.millisecondsSinceEpoch + 3000, cid: 2, ease: 3, ivl: 5),
+        );
+        await db.close();
+        await tester.pumpWidget(const MaterialApp(home: DeckHomeLoader()));
+        await pumpUntil(tester, find.text('Test'));
+      });
+      final doneTile = find.ancestor(
+        of: find.text('已完成'),
+        matching: find.byType(Container),
+      ).first;
+      expect(
+        find.descendant(of: doneTile, matching: find.text('2')),
+        findsOneWidget,
+      );
     });
   });
 }

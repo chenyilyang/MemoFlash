@@ -51,6 +51,20 @@ void main() {
     );
   });
 
+  test('shape-safe shadow groups have no BlurStyle.inner', () {
+    for (final group in <List<BoxShadow>>[
+      AppTheme.primaryButtonShadow,
+      AppTheme.pillShadow,
+      AppTheme.pressedShadow,
+    ]) {
+      expect(group, isNotEmpty);
+      expect(
+        group.any((s) => s.blurStyle == BlurStyle.inner),
+        isFalse,
+      );
+    }
+  });
+
   test('tabularFigure returns TextStyle with tabular figures', () {
     final defaultStyle = AppTheme.tabularFigure();
     expect(

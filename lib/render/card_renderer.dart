@@ -86,6 +86,8 @@ class CardRenderer {
       );
       loadError = null;
       return '<!DOCTYPE html><html><head><meta charset="utf-8">'
+          '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
+          'maximum-scale=1.0, user-scalable=no">'
           '<style>${noteType.css}</style>$_bridgeShim'
           '</head><body class="card">$body</body></html>';
     } catch (e) {
@@ -200,7 +202,9 @@ class CardRenderer {
   String _fallbackPage() {
     final text =
         note.fields.isEmpty ? '' : _escapeHtml(note.fields.first);
-    return '<!DOCTYPE html><html><head><meta charset="utf-8"></head>'
+    return '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
+        'maximum-scale=1.0, user-scalable=no"></head>'
         '<body class="card">'
         '<p class="memo-error">This card could not be rendered.</p>'
         '<p>$text</p></body></html>';
@@ -237,6 +241,6 @@ class CardRenderer {
   /// adds no visible controls and never throws (a missing channel
   /// is swallowed), so an unbridged load stays silent.
   static const String _bridgeShim = r'''<script>
-(function(){function post(msg){try{if(window.MemoBridgeChannel){window.MemoBridgeChannel.postMessage(JSON.stringify(msg));}}catch(e){}}window.MemoBridge={post:post};document.addEventListener('click',function(e){var t=e.target.closest?e.target.closest('[data-sound]'):null;if(t){e.preventDefault();post({type:'playAudio',src:t.getAttribute('data-sound')});}});document.addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.classList&&e.target.classList.contains('memo-type')){post({type:'submitAnswer',value:e.target.value});}});})();
+(function(){function post(msg){try{if(window.MemoBridgeChannel){window.MemoBridgeChannel.postMessage(JSON.stringify(msg));}}catch(e){}}window.MemoBridge={post:post};document.addEventListener('click',function(e){var t=e.target.closest?e.target.closest('[data-sound]'):null;if(t){e.preventDefault();post({type:'playAudio',src:t.getAttribute('data-sound')});}});document.addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.classList&&e.target.classList.contains('memo-type')){post({type:'submitAnswer',value:e.target.value});}});document.addEventListener('focusin',function(e){if(e.target&&e.target.classList&&e.target.classList.contains('memo-type')){var el=e.target;setTimeout(function(){try{el.scrollIntoView({block:'center',behavior:'smooth'});}catch(_){try{el.scrollIntoView();}catch(__){}}},150);}});window.addEventListener('resize',function(){var ae=document.activeElement;if(ae&&ae.classList&&ae.classList.contains('memo-type')){try{ae.scrollIntoView({block:'nearest'});}catch(_){}}});})();
 </script>''';
 }

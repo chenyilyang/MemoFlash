@@ -73,7 +73,8 @@ class _SettingsPageState extends State<SettingsPage> {
     ];
 
     return Scaffold(
-      backgroundColor: AppTheme.canvas,
+      backgroundColor:
+          widget.showAppBar ? AppTheme.canvas : AppTheme.surface,
       appBar: widget.showAppBar
           // Top-bar exception (2026-11-03): raised above the
           // content below.
@@ -90,7 +91,9 @@ class _SettingsPageState extends State<SettingsPage> {
           final settings = widget.settingsStore.settings;
           final counts = widget.missingCounts;
           return ListView(
-            padding: const EdgeInsets.all(16),
+            padding: widget.showAppBar
+                ? const EdgeInsets.all(16)
+                : const EdgeInsets.fromLTRB(16, 6, 16, 16),
             children: [
               const Text(
                 '音频',
@@ -105,7 +108,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 '问题侧、答案侧自动播放与静音',
                 style: TextStyle(fontSize: 14, color: AppTheme.ink500),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
@@ -157,7 +160,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
               if (translationStore != null) ...[
-                const SizedBox(height: 22),
+                const SizedBox(height: AppTheme.gap),
                 const Text(
                   '翻译',
                   style: TextStyle(
@@ -171,7 +174,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   '离线端侧翻译目标语言与模型状态',
                   style: TextStyle(fontSize: 14, color: AppTheme.ink500),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 _TranslationSettingsPanel(
                   settingsStore: translationStore,
                   translationService: translationService,
@@ -303,12 +306,12 @@ class _TranslationSettingsPanel extends StatelessWidget {
                       horizontal: 12,
                       vertical: 7,
                     ),
-                    decoration: BoxDecoration(
+                    decoration: const ShapeDecoration(
                       color: AppTheme.surface,
-                      borderRadius:
-                          BorderRadius.circular(AppTheme.controlRadius),
-                      border: Border.all(color: AppTheme.hairline),
-                      boxShadow: AppTheme.raisedSm,
+                      shape: StadiumBorder(
+                        side: BorderSide(color: AppTheme.hairline),
+                      ),
+                      shadows: AppTheme.pillShadow,
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -375,12 +378,12 @@ class _TranslationSettingsPanel extends StatelessWidget {
                       horizontal: 12,
                       vertical: 7,
                     ),
-                    decoration: BoxDecoration(
+                    decoration: const ShapeDecoration(
                       color: AppTheme.surface,
-                      borderRadius:
-                          BorderRadius.circular(AppTheme.controlRadius),
-                      border: Border.all(color: AppTheme.hairline),
-                      boxShadow: AppTheme.raisedSm,
+                      shape: StadiumBorder(
+                        side: BorderSide(color: AppTheme.hairline),
+                      ),
+                      shadows: AppTheme.pillShadow,
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -584,11 +587,12 @@ class _DownloadedModelRow extends StatelessWidget {
                 horizontal: 12,
                 vertical: 7,
               ),
-              decoration: BoxDecoration(
+              decoration: const ShapeDecoration(
                 color: AppTheme.surface,
-                borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-                border: Border.all(color: AppTheme.hairline),
-                boxShadow: AppTheme.raisedSm,
+                shape: StadiumBorder(
+                  side: BorderSide(color: AppTheme.hairline),
+                ),
+                shadows: AppTheme.pillShadow,
               ),
               child: Text(
                 deleting ? '删除中…' : '删除',
@@ -673,11 +677,9 @@ class _TargetLanguagePickerSheet extends StatelessWidget {
                               horizontal: 10,
                               vertical: 4,
                             ),
-                            decoration: BoxDecoration(
+                            decoration: const ShapeDecoration(
                               color: AppTheme.primaryButtonBottom,
-                              borderRadius: BorderRadius.circular(
-                                AppTheme.controlRadius,
-                              ),
+                              shape: StadiumBorder(),
                             ),
                             child: const Text(
                               '当前',
@@ -714,7 +716,7 @@ class _InsetNoticeLine extends StatelessWidget {
       decoration: BoxDecoration(
         color: AppTheme.surface,
         borderRadius: BorderRadius.circular(13),
-        boxShadow: AppTheme.insetSm,
+        border: Border.all(color: AppTheme.borderSubtle),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -846,15 +848,6 @@ class _NeumorphicToggle extends StatelessWidget {
 
   final bool value;
 
-  static const List<BoxShadow> _onShadow = <BoxShadow>[
-    BoxShadow(
-      offset: Offset(2, 2),
-      blurRadius: 6,
-      color: Color(0x73000000),
-      blurStyle: BlurStyle.inner,
-    ),
-  ];
-
   @override
   Widget build(BuildContext context) {
     return AnimatedContainer(
@@ -864,9 +857,11 @@ class _NeumorphicToggle extends StatelessWidget {
       height: 30,
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: value ? AppTheme.ink900 : AppTheme.surface,
-        borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-        boxShadow: value ? _onShadow : AppTheme.insetMd,
+        color: value ? AppTheme.ink900 : AppTheme.canvas,
+        borderRadius: BorderRadius.circular(15.0),
+        border: Border.all(
+          color: value ? AppTheme.primaryButtonBorder : AppTheme.borderSubtle,
+        ),
       ),
       child: AnimatedAlign(
         duration: const Duration(milliseconds: 200),
@@ -884,9 +879,9 @@ class _NeumorphicToggle extends StatelessWidget {
             ),
             boxShadow: <BoxShadow>[
               BoxShadow(
-                offset: Offset(2, 2),
-                blurRadius: 5,
-                color: Color(0x7378808E),
+                offset: Offset(0, 1.5),
+                blurRadius: 4,
+                color: Color(0x4D78808E),
               ),
             ],
           ),
