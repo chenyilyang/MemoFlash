@@ -755,6 +755,43 @@ class _SourceData {
     }
   }
 
+  static int? _tryInt(Object? raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    if (raw is num) return raw.isFinite ? raw.toInt() : null;
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return null;
+      final asInt = int.tryParse(trimmed);
+      if (asInt != null) return asInt;
+      final asDouble = double.tryParse(trimmed);
+      if (asDouble != null && asDouble.isFinite) return asDouble.toInt();
+    }
+    return null;
+  }
+
+  static int _asInt(Object? raw, [int fallback = 0]) =>
+      _tryInt(raw) ?? fallback;
+
+  static double? _tryDouble(Object? raw) {
+    if (raw == null) return null;
+    if (raw is num) return raw.isFinite ? raw.toDouble() : null;
+    if (raw is String) {
+      final parsed = double.tryParse(raw.trim());
+      if (parsed != null && parsed.isFinite) return parsed;
+    }
+    return null;
+  }
+
+  static String _asString(Object? raw, [String fallback = '']) {
+    if (raw == null) return fallback;
+    if (raw is String) return raw;
+    if (raw is num || raw is bool) return raw.toString();
+    return fallback;
+  }
+
+  static String? _tryString(Object? raw) => raw is String ? raw : null;
+
   static _SourceData _readFrom(sqlite3.Database src) {
     final colRows =
         src.select('SELECT models, decks, dconf, crt FROM col LIMIT 1');
@@ -762,8 +799,8 @@ class _SourceData {
       throw const ImportException('Source collection has no col row.');
     }
     final col = colRows.first;
-    final modelsJson = col['models'] as String?;
-    final decksJson = col['decks'] as String?;
+    final modelsJson = _tryString(col['models']);
+    final decksJson = _tryString(col['decks']);
     if (modelsJson == null || decksJson == null) {
       throw const ImportException(
           'Source collection col row lacks models/decks.');
@@ -773,24 +810,24 @@ class _SourceData {
     // cannot write dues desktop Anki understands, so a package
     // lacking it fails clearly instead of importing with a wrong
     // anchor. Real Anki collections always carry crt.
-    final crt = col['crt'] as int?;
+    final crt = _tryInt(col['crt']);
     if (crt == null || crt <= 0) {
       throw const ImportException(
           'Source collection col row lacks a valid crt.');
     }
     final decks = _parseDecks(decksJson);
-    final configs = _parseDconf(col['dconf'] as String?);
+    final configs = _parseDconf(_tryString(col['dconf']));
     final noteTypes = _parseModels(modelsJson);
     final notes = src
         .select('SELECT id, guid, mid, mod, usn, tags, flds FROM notes')
         .map((row) => Note(
-              id: row['id'] as int?,
-              guid: row['guid'] as String? ?? '',
-              mid: row['mid'] as int? ?? 0,
-              mod: row['mod'] as int? ?? 0,
-              usn: row['usn'] as int? ?? 0,
-              tags: row['tags'] as String? ?? '',
-              flds: row['flds'] as String? ?? '',
+              id: _tryInt(row['id']),
+              guid: _asString(row['guid']),
+              mid: _asInt(row['mid']),
+              mod: _asInt(row['mod']),
+              usn: _asInt(row['usn']),
+              tags: _asString(row['tags']),
+              flds: _asString(row['flds']),
             ))
         .toList();
     final cards = src
@@ -798,19 +835,19 @@ class _SourceData {
             'SELECT id, nid, did, ord, mod, usn, type, queue, due, ivl, '
             'factor, reps, lapses FROM cards')
         .map((row) => Card(
-              id: row['id'] as int?,
-              nid: row['nid'] as int? ?? 0,
-              did: row['did'] as int? ?? 0,
-              ord: row['ord'] as int? ?? 0,
-              mod: row['mod'] as int? ?? 0,
-              usn: row['usn'] as int? ?? 0,
-              type: row['type'] as int? ?? 0,
-              queue: row['queue'] as int? ?? 0,
-              due: row['due'] as int? ?? 0,
-              ivl: row['ivl'] as int? ?? 0,
-              factor: row['factor'] as int? ?? 0,
-              reps: row['reps'] as int? ?? 0,
-              lapses: row['lapses'] as int? ?? 0,
+              id: _tryInt(row['id']),
+              nid: _asInt(row['nid']),
+              did: _asInt(row['did']),
+              ord: _asInt(row['ord']),
+              mod: _asInt(row['mod']),
+              usn: _asInt(row['usn']),
+              type: _asInt(row['type']),
+              queue: _asInt(row['queue']),
+              due: _asInt(row['due']),
+              ivl: _asInt(row['ivl']),
+              factor: _asInt(row['factor']),
+              reps: _asInt(row['reps']),
+              lapses: _asInt(row['lapses']),
             ))
         .toList();
     final revlogs = _tableExists(src, 'revlog')
@@ -819,15 +856,15 @@ class _SourceData {
                 'SELECT id, cid, usn, ease, ivl, lastIvl, factor, time, '
                 'type FROM revlog')
             .map((row) => Revlog(
-                  id: row['id'] as int?,
-                  cid: row['cid'] as int? ?? 0,
-                  usn: row['usn'] as int? ?? 0,
-                  ease: row['ease'] as int? ?? 0,
-                  ivl: row['ivl'] as int? ?? 0,
-                  lastIvl: row['lastIvl'] as int? ?? 0,
-                  factor: row['factor'] as int? ?? 0,
-                  time: row['time'] as int? ?? 0,
-                  type: row['type'] as int? ?? 0,
+                  id: _tryInt(row['id']),
+                  cid: _asInt(row['cid']),
+                  usn: _asInt(row['usn']),
+                  ease: _asInt(row['ease']),
+                  ivl: _asInt(row['ivl']),
+                  lastIvl: _asInt(row['lastIvl']),
+                  factor: _asInt(row['factor']),
+                  time: _asInt(row['time']),
+                  type: _asInt(row['type']),
                 ))
             .toList()
         : <Revlog>[];
@@ -835,9 +872,9 @@ class _SourceData {
         ? src
             .select('SELECT oid, type, usn FROM graves')
             .map((row) => Grave(
-                  oid: row['oid'] as int? ?? 0,
-                  type: row['type'] as int? ?? 0,
-                  usn: row['usn'] as int? ?? 0,
+                  oid: _asInt(row['oid']),
+                  type: _asInt(row['type']),
+                  usn: _asInt(row['usn']),
                 ))
             .toList()
         : <Grave>[];
@@ -872,15 +909,15 @@ class _SourceData {
         throw ImportException(
             'Source col deck ${entry.key} is not an object.');
       }
-      final id = value['id'] as int? ?? int.tryParse(entry.key);
+      final id = _tryInt(value['id']) ?? _tryInt(entry.key);
       if (id == null) {
         throw ImportException(
             'Source col deck ${entry.key} has no id.');
       }
       decks.add(Deck(
         id: id,
-        name: value['name'] as String? ?? '',
-        configId: value['conf'] as int?,
+        name: _asString(value['name']),
+        configId: _tryInt(value['conf']),
       ));
     }
     return decks;
@@ -908,16 +945,18 @@ class _SourceData {
         throw ImportException(
             'Source col dconf ${entry.key} is not an object.');
       }
-      final id = value['id'] as int? ?? int.tryParse(entry.key);
+      final id = _tryInt(value['id']) ?? _tryInt(entry.key);
       if (id == null) {
         throw ImportException(
             'Source col dconf ${entry.key} has no id.');
       }
-      final newSection = value['new'] as Map<String, dynamic>?;
-      final lapseSection = value['lapse'] as Map<String, dynamic>?;
+      final rawNew = value['new'];
+      final newSection = rawNew is Map<String, dynamic> ? rawNew : null;
+      final rawLapse = value['lapse'];
+      final lapseSection = rawLapse is Map<String, dynamic> ? rawLapse : null;
       configs.add(DeckConfig(
         id: id,
-        name: value['name'] as String? ?? '',
+        name: _asString(value['name']),
         learningSteps:
             _parseMinuteSteps(newSection?['delays']) ??
                 defaults.learningSteps,
@@ -937,8 +976,9 @@ class _SourceData {
   static List<Duration>? _parseMinuteSteps(Object? raw) {
     if (raw is! List) return null;
     final steps = raw
-        .whereType<num>()
-        .map((n) => Duration(seconds: (n.toDouble() * 60).round()))
+        .map(_tryDouble)
+        .whereType<double>()
+        .map((n) => Duration(seconds: (n * 60).round()))
         .where((d) => d > Duration.zero)
         .toList();
     return steps.isEmpty ? null : steps;
@@ -949,8 +989,9 @@ class _SourceData {
   static Duration? _parseGraduatingInterval(Object? raw) {
     if (raw is! List) return null;
     for (final value in raw) {
-      if (value is num && value > 0) {
-        return Duration(days: value.toInt());
+      final days = _tryInt(value);
+      if (days != null && days > 0) {
+        return Duration(days: days);
       }
     }
     return null;
@@ -968,19 +1009,21 @@ class _SourceData {
         throw ImportException(
             'Source col model ${entry.key} is not an object.');
       }
-      final modelId = value['id'] as int? ?? int.tryParse(entry.key);
+      final modelId = _tryInt(value['id']) ?? _tryInt(entry.key);
       if (modelId == null) {
         throw ImportException(
             'Source col model ${entry.key} has no id.');
       }
-      final modelName = value['name'] as String? ?? '';
-      final css = value['css'] as String? ?? '';
-      final fieldNames = ((value['flds'] as List?) ?? [])
+      final modelName = _asString(value['name']);
+      final css = _asString(value['css']);
+      final rawFields = value['flds'];
+      final fieldNames = (rawFields is List ? rawFields : const [])
           .whereType<Map<String, dynamic>>()
-          .map((f) => f['name'] as String? ?? '')
+          .map((f) => _asString(f['name']))
           .where((n) => n.isNotEmpty)
           .toList();
-      final templates = ((value['tmpls'] as List?) ?? [])
+      final rawTemplates = value['tmpls'];
+      final templates = (rawTemplates is List ? rawTemplates : const [])
           .whereType<Map<String, dynamic>>()
           .toList();
       if (templates.isEmpty) {
@@ -989,13 +1032,14 @@ class _SourceData {
       }
       for (var i = 0; i < templates.length; i++) {
         final tmpl = templates[i];
+        final tmplName = _asString(tmpl['name'], 'Card ${i + 1}');
         noteTypes.add(NoteType(
           id: modelId * 1000 + i,
           name: templates.length == 1
               ? modelName
-              : '$modelName / ${tmpl['name'] as String? ?? 'Card ${i + 1}'}',
-          qfmt: tmpl['qfmt'] as String? ?? '',
-          afmt: tmpl['afmt'] as String? ?? '',
+              : '$modelName / $tmplName',
+          qfmt: _asString(tmpl['qfmt']),
+          afmt: _asString(tmpl['afmt']),
           css: css,
           fieldNames: fieldNames,
         ));

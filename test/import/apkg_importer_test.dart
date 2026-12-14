@@ -1424,4 +1424,266 @@ void main() {
     expect(store.exists('pic.png'), isTrue);
     expect(store.exists('sound.mp3'), isTrue);
   });
+
+  test(
+      'legacy schema v11 apkg with non-numeric sfld and string JSON ids imports cleanly',
+      () async {
+    final tmp = await Directory.systemTemp.createTemp('memojourney-sfld-');
+    addTearDown(() async {
+      if (await tmp.exists()) await tmp.delete(recursive: true);
+    });
+    final collectionPath = '${tmp.path}/collection.sqlite';
+    final src = sqlite3.sqlite3.open(collectionPath);
+    src.execute(
+        'CREATE TABLE col (id INTEGER PRIMARY KEY, crt INTEGER, mod INTEGER, scm INTEGER, ver INTEGER, dty INTEGER, usn INTEGER, ls INTEGER, conf TEXT, models TEXT, decks TEXT, dconf TEXT, tags TEXT)');
+    src.execute(
+        'CREATE TABLE notes (id INTEGER PRIMARY KEY, guid TEXT, mid INTEGER, mod INTEGER, usn INTEGER, tags TEXT, flds TEXT, sfld INTEGER, csum INTEGER, flags INTEGER, data TEXT)');
+    src.execute(
+        'CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, ord INTEGER, mod INTEGER, usn INTEGER, type INTEGER, queue INTEGER, due INTEGER, ivl INTEGER, factor INTEGER, reps INTEGER, lapses INTEGER, left INTEGER, odue INTEGER, odid INTEGER, flags INTEGER, data TEXT)');
+    const modelId = 1495738291042;
+    const deckId = 1495738291043;
+    const secondDeckId = 1495738291044;
+    final models = jsonEncode({
+      '$modelId': {
+        'id': '$modelId',
+        'name': 'QuranModel',
+        'css': '',
+        'flds': [
+          {'name': 'Surah'},
+          {'name': 'Ayah'},
+        ],
+        'tmpls': [
+          {
+            'name': 'Card 1',
+            'qfmt': '{{Surah}}',
+            'afmt': '{{FrontSide}}<hr>{{Ayah}}',
+          },
+        ],
+      },
+    });
+    final decks = jsonEncode({
+      '1': {'id': 1, 'name': 'Default', 'conf': '1'},
+      '$deckId': {'id': '$deckId', 'name': 'Quran Revision Aid', 'conf': '1'},
+      '$secondDeckId': {
+        'id': '$secondDeckId',
+        'name': 'BadConfDeck',
+        'conf': 'invalid-conf',
+      },
+    });
+    final dconf = jsonEncode({
+      '1': {
+        'id': '1',
+        'name': 'Default',
+        'new': {
+          'delays': ['1', '10'],
+          'ints': ['2', 4, 7],
+        },
+        'lapse': {
+          'delays': ['15'],
+        },
+      },
+    });
+    src.execute(
+      'INSERT INTO col (id, crt, mod, scm, ver, dty, usn, ls, conf, models, decks, dconf, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [1, 1495700000, 0, 0, 11, 0, 0, 0, '{}', models, decks, dconf, '{}'],
+    );
+    final noteRows = [
+      (id: 1, guid: 'q-1', flds: '١\x1fAl-Fatihah', sfld: '١'),
+      (id: 2, guid: 'q-2', flds: '٢\x1fAl-Baqarah', sfld: '٢'),
+      (id: 3, guid: 'q-3', flds: 'text\x1fAl-Imran', sfld: 'non-numeric'),
+    ];
+    for (final n in noteRows) {
+      src.execute(
+        'INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [n.id, n.guid, modelId, 100, 0, '', n.flds, n.sfld, 'not-an-int', 0, ''],
+      );
+      src.execute(
+        'INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [100 + n.id, n.id, deckId, 0, 0, 0, 0, 0, n.id, 0, 0, 0, 0, 0, 0, 0, 0, ''],
+      );
+    }
+    src.close();
+
+    final collectionBytes = await File(collectionPath).readAsBytes();
+    final archive = Archive()
+      ..addFile(ArchiveFile(
+          'collection.anki2', collectionBytes.length, collectionBytes))
+      ..addFile(ArchiveFile('media', 2, utf8.encode('{}')));
+    final pkgPath = '${tmp.path}/quran_legacy.apkg';
+    await File(pkgPath).writeAsBytes(ZipEncoder().encode(archive));
+
+    final report =
+        await ApkgImporter(db: db, mediaDirectory: mediaDir).import(pkgPath);
+    expect(report.importedNotes, 3);
+    expect(report.importedCards, 3);
+    expect(report.failed, 0);
+
+    final mainDeck = await DeckRepository(db).getById(deckId);
+    expect(mainDeck, isNotNull);
+    expect(mainDeck!.name, 'Quran Revision Aid');
+    expect(mainDeck.configId, 1);
+
+    final badConfDeck = await DeckRepository(db).getById(secondDeckId);
+    expect(badConfDeck, isNotNull);
+    expect(badConfDeck!.configId, isNull);
+
+    final config = await DeckConfigRepository(db).getById(1);
+    expect(config, isNotNull);
+    expect(
+      config!.learningSteps,
+      const [Duration(minutes: 1), Duration(minutes: 10)],
+    );
+    expect(config.graduatingInterval, const Duration(days: 2));
+    expect(config.lapseRelearningSteps, const [Duration(minutes: 15)]);
+
+    final noteType = await NoteTypeRepository(db).getById(modelId * 1000);
+    expect(noteType, isNotNull);
+    expect(noteType!.name, 'QuranModel');
+    expect(noteType.fieldNames, ['Surah', 'Ayah']);
+
+    final notes = await NoteRepository(db).getAll();
+    expect(notes, hasLength(3));
+    expect(notes.map((n) => n.mid).toSet(), {modelId});
+    final cards = await CardRepository(db).getAll();
+    expect(cards, hasLength(3));
+    expect(cards.map((c) => c.did).toSet(), {deckId});
+  });
+
+  test(
+      'tolerant SQLite row type coercion handles string numbers and invalid values across tables',
+      () async {
+    final tmp = await Directory.systemTemp.createTemp('memojourney-coercion-');
+    addTearDown(() async {
+      if (await tmp.exists()) await tmp.delete(recursive: true);
+    });
+    final collectionPath = '${tmp.path}/collection.sqlite';
+    final src = sqlite3.sqlite3.open(collectionPath);
+    src.execute(
+        'CREATE TABLE col (models TEXT, decks TEXT, dconf TEXT, crt TEXT)');
+    src.execute(
+        'CREATE TABLE notes (id TEXT, guid TEXT, mid TEXT, mod TEXT, usn TEXT, tags TEXT, flds TEXT)');
+    src.execute(
+        'CREATE TABLE cards (id TEXT, nid TEXT, did TEXT, ord TEXT, mod TEXT, usn TEXT, type TEXT, queue TEXT, due TEXT, ivl TEXT, factor TEXT, reps TEXT, lapses TEXT)');
+    src.execute(
+        'CREATE TABLE revlog (id TEXT, cid TEXT, usn TEXT, ease TEXT, ivl TEXT, lastIvl TEXT, factor TEXT, time TEXT, type TEXT)');
+    src.execute('CREATE TABLE graves (oid TEXT, type TEXT, usn TEXT)');
+
+    final models = jsonEncode({
+      '500': {
+        'id': 500,
+        'name': 'CoerceModel',
+        'css': '',
+        'flds': [
+          {'name': 'Front'},
+          {'name': 'Back'},
+        ],
+        'tmpls': [
+          {'name': 'Card 1', 'qfmt': '{{Front}}', 'afmt': '{{Back}}'},
+        ],
+      },
+    });
+    final decks = jsonEncode({
+      '600': {'id': 600, 'name': 'CoerceDeck'},
+    });
+    src.execute(
+      'INSERT INTO col (models, decks, dconf, crt) VALUES (?, ?, ?, ?)',
+      [models, decks, null, '1700000000'],
+    );
+    src.execute(
+      'INSERT INTO notes (id, guid, mid, mod, usn, tags, flds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ['10', 12345, '500', 'abc', '١', 'tag1', 999],
+    );
+    src.execute(
+      'INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ['20', '10', '600', '0', 'bad', 'bad', '2', '2', '12', '2.0', '2500', '١', 'abc'],
+    );
+    src.execute(
+      'INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ['1700000001000', '20', 'bad', '3', '2', '1', '2500', '4500', '1'],
+    );
+    src.execute(
+      'INSERT INTO graves (oid, type, usn) VALUES (?, ?, ?)',
+      ['77', '1', 'bad'],
+    );
+    src.close();
+
+    final collectionBytes = await File(collectionPath).readAsBytes();
+    final archive = Archive()
+      ..addFile(ArchiveFile(
+          'collection.anki2', collectionBytes.length, collectionBytes))
+      ..addFile(ArchiveFile('media', 2, utf8.encode('{}')));
+    final pkgPath = '${tmp.path}/coerce.apkg';
+    await File(pkgPath).writeAsBytes(ZipEncoder().encode(archive));
+
+    final report =
+        await ApkgImporter(db: db, mediaDirectory: mediaDir).import(pkgPath);
+    expect(report.importedNotes, 1);
+    expect(report.importedCards, 1);
+    expect(await db.meta('crt'), 1700000000);
+
+    final note = await NoteRepository(db).getById(10);
+    expect(note, isNotNull);
+    expect(note!.guid, '12345');
+    expect(note.mid, 500);
+    expect(note.mod, 0);
+    expect(note.usn, 0);
+    expect(note.flds, '999');
+
+    final card = await CardRepository(db).getById(20);
+    expect(card, isNotNull);
+    expect(card!.nid, 10);
+    expect(card.did, 600);
+    expect(card.ord, 0);
+    expect(card.due, 12);
+    expect(card.ivl, 2);
+    expect(card.reps, 0);
+    expect(card.lapses, 0);
+
+    final revlogs = await RevlogRepository(db).getAll();
+    expect(revlogs, hasLength(1));
+    expect(revlogs.single.id, 1700000001000);
+    expect(revlogs.single.cid, 20);
+    expect(revlogs.single.usn, 0);
+    expect(revlogs.single.ease, 3);
+
+    final graves = await db.graves();
+    expect(graves, hasLength(1));
+    expect(graves.single.oid, 77);
+    expect(graves.single.type, 1);
+    expect(graves.single.usn, 0);
+
+    // Negative string ord still fails validation cleanly with ImportException.
+    final badOrdPath = '${tmp.path}/bad_ord_col.sqlite';
+    final badSrc = sqlite3.sqlite3.open(badOrdPath);
+    badSrc.execute(
+        'CREATE TABLE col (models TEXT, decks TEXT, dconf TEXT, crt TEXT)');
+    badSrc.execute(
+        'CREATE TABLE notes (id TEXT, guid TEXT, mid TEXT, mod TEXT, usn TEXT, tags TEXT, flds TEXT)');
+    badSrc.execute(
+        'CREATE TABLE cards (id TEXT, nid TEXT, did TEXT, ord TEXT, mod TEXT, usn TEXT, type TEXT, queue TEXT, due TEXT, ivl TEXT, factor TEXT, reps TEXT, lapses TEXT)');
+    badSrc.execute(
+      'INSERT INTO col (models, decks, dconf, crt) VALUES (?, ?, ?, ?)',
+      [models, decks, null, '1700000000'],
+    );
+    badSrc.execute(
+      'INSERT INTO notes (id, guid, mid, mod, usn, tags, flds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ['11', 'guid-bad-ord', '500', '0', '0', '', 'f\x1fb'],
+    );
+    badSrc.execute(
+      'INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ['21', '11', '600', '-1', '0', '0', '0', '0', '0', '0', '0', '0', '0'],
+    );
+    badSrc.close();
+    final badBytes = await File(badOrdPath).readAsBytes();
+    final badArchive = Archive()
+      ..addFile(ArchiveFile('collection.anki2', badBytes.length, badBytes))
+      ..addFile(ArchiveFile('media', 2, utf8.encode('{}')));
+    final badPkgPath = '${tmp.path}/bad_ord.apkg';
+    await File(badPkgPath).writeAsBytes(ZipEncoder().encode(badArchive));
+    await expectLater(
+      ApkgImporter(db: db, mediaDirectory: mediaDir).import(badPkgPath),
+      throwsA(isA<ImportException>().having(
+          (e) => e.message, 'message', contains('negative template index'))),
+    );
+  });
 }
