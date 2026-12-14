@@ -17,12 +17,17 @@ import 'translation/translation_service.dart';
 import 'translation/translation_settings.dart';
 
 void main() {
-  runApp(MemoJourneyApp());
+  runApp(const MemoJourneyApp());
 }
 
-class MemoJourneyApp extends StatelessWidget {
-  MemoJourneyApp({super.key});
+class MemoJourneyApp extends StatefulWidget {
+  const MemoJourneyApp({super.key});
 
+  @override
+  State<MemoJourneyApp> createState() => _MemoJourneyAppState();
+}
+
+class _MemoJourneyAppState extends State<MemoJourneyApp> {
   /// The one live audio-settings store, shared by the 复习 tab's
   /// sessions and the 我的 tab's settings page.
   final AudioSettingsStore audioSettings = AudioSettingsStore();

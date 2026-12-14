@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:audioplayers/audioplayers.dart' as ap;
 import 'package:flutter/foundation.dart';
 
@@ -96,6 +98,11 @@ class AudioSettingsStore extends ChangeNotifier {
 /// with no audio device, so they must never touch the real player.
 abstract class AudioPlayerBackend {
   Future<void> play(Uri uri);
+
+  /// Plays [uri] and waits until playback completes or is interrupted
+  /// (stopped/paused/disposed). Defaults to [play] for test fakes.
+  Future<void> playAndWait(Uri uri) => play(uri);
+
   Future<void> stop();
 
   /// Releases player resources. No-op by default; the real backend
@@ -121,6 +128,50 @@ class AudioplayersBackend implements AudioPlayerBackend {
       return _audioPlayer.play(ap.DeviceFileSource(uri.toFilePath()));
     }
     return _audioPlayer.play(ap.UrlSource(uri.toString()));
+  }
+
+  @override
+  Future<void> playAndWait(Uri uri) async {
+    final player = _audioPlayer;
+    if (player.state == ap.PlayerState.playing) {
+      await player.stop();
+    }
+    final done = Completer<void>();
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
+
+    var started = false;
+    final completeSub = player.onPlayerComplete.listen(
+      (_) => finish(),
+      onError: (_) => finish(),
+      onDone: finish,
+    );
+    final stateSub = player.onPlayerStateChanged.listen(
+      (state) {
+        if (state == ap.PlayerState.playing) {
+          started = true;
+        } else if (started &&
+            (state == ap.PlayerState.stopped ||
+                state == ap.PlayerState.paused ||
+                state == ap.PlayerState.completed ||
+                state == ap.PlayerState.disposed)) {
+          finish();
+        }
+      },
+      onError: (_) => finish(),
+      onDone: finish,
+    );
+    try {
+      await play(uri);
+      if (player.state != ap.PlayerState.playing) {
+        finish();
+      }
+      await done.future;
+    } finally {
+      await completeSub.cancel();
+      await stateSub.cancel();
+    }
   }
 
   @override
@@ -209,6 +260,16 @@ class AudioService {
     final uri = store.resolve(filename);
     if (uri == null) return false;
     await _player.play(uri);
+    return true;
+  }
+
+  /// Plays one template sound file and waits for playback to complete
+  /// (or be interrupted). Used by multi-sound autoplay sequences.
+  Future<bool> playFileAndWait(String filename) async {
+    if (filename.isEmpty) return false;
+    final uri = store.resolve(filename);
+    if (uri == null) return false;
+    await _player.playAndWait(uri);
     return true;
   }
 

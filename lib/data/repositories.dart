@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'anki_database.dart';
 import 'models.dart';
 
@@ -37,7 +39,11 @@ class DeckRepository {
     return db.backend.update('decks', deck.toMap(), 'id', deck.id);
   }
 
-  Future<int> delete(int id) => db.backend.delete('decks', 'id', id);
+  Future<int> delete(int id) => db.transaction(() async {
+        final deleted = await db.backend.delete('decks', 'id', id);
+        await DeckMediaRepository(db).unbindDeck(id);
+        return deleted;
+      });
 }
 
 class DeckConfigRepository {
@@ -243,4 +249,182 @@ class RevlogRepository {
   }
 
   Future<List<Revlog>> getAll() => db.revlogs();
+}
+
+/// Manages per-deck scoped media mappings and content-addressed blobs.
+///
+/// Each import allocates a `scope_id` mapped in `deck_media_scopes` to
+/// the decks it created/updated, and writes `filename -> storage_path`
+/// entries into `media_files`. Legacy decks without a scope entry
+/// return a `null` map from [mediaMapForDeck] so callers fall back to
+/// flat files in the media directory.
+class DeckMediaRepository {
+  DeckMediaRepository(this.db);
+
+  static const String blobsDirName = '_blobs';
+  static const String _nextScopeMetaKey = 'next_media_scope_id';
+
+  final AnkiDatabase db;
+
+  Future<int?> scopeIdForDeck(int deckId) async {
+    final rows = await db.backend.query(
+      'deck_media_scopes',
+      whereColumn: 'deck_id',
+      whereValue: deckId,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['scope_id'] as int?;
+  }
+
+  Future<Map<String, String>> mediaMapForScope(int scopeId) async {
+    final rows = await db.backend.query(
+      'media_files',
+      whereColumn: 'scope_id',
+      whereValue: scopeId,
+    );
+    final result = <String, String>{};
+    for (final row in rows) {
+      final filename = row['filename'] as String?;
+      final storagePath = row['storage_path'] as String?;
+      if (filename != null &&
+          filename.isNotEmpty &&
+          storagePath != null &&
+          storagePath.isNotEmpty) {
+        result[filename] = storagePath;
+      }
+    }
+    return result;
+  }
+
+  /// Returns the media mapping for [deckId], or `null` when the deck
+  /// has no scope entry (legacy flat-directory storage).
+  Future<Map<String, String>?> mediaMapForDeck(int deckId) async {
+    final scopeId = await scopeIdForDeck(deckId);
+    if (scopeId == null) return null;
+    return mediaMapForScope(scopeId);
+  }
+
+  /// Allocates a fresh media scope inside the caller's transaction,
+  /// stores [mediaEntries], rebinds [deckIds], and cleans up any
+  /// previously bound scope records that become unreferenced.
+  Future<int> bindImportMedia({
+    required Iterable<int> deckIds,
+    required Map<String, String> mediaEntries,
+  }) async {
+    final uniqueDeckIds = deckIds.toSet().toList();
+    if (uniqueDeckIds.isEmpty) return 0;
+
+    final oldScopeIds = <int>{};
+    for (final deckId in uniqueDeckIds) {
+      final existing = await scopeIdForDeck(deckId);
+      if (existing != null) oldScopeIds.add(existing);
+    }
+
+    final scopeId = (await db.meta(_nextScopeMetaKey) ?? 0) + 1;
+    await db.setMeta(_nextScopeMetaKey, scopeId);
+
+    for (final entry in mediaEntries.entries) {
+      await db.backend.insert('media_files', {
+        'scope_id': scopeId,
+        'filename': entry.key,
+        'storage_path': entry.value,
+      });
+    }
+
+    for (final deckId in uniqueDeckIds) {
+      await db.backend.delete('deck_media_scopes', 'deck_id', deckId);
+      await db.backend.insert('deck_media_scopes', {
+        'deck_id': deckId,
+        'scope_id': scopeId,
+      });
+    }
+
+    for (final oldScopeId in oldScopeIds) {
+      if (oldScopeId == scopeId) continue;
+      await _deleteScopeIfUnreferenced(oldScopeId);
+    }
+    return scopeId;
+  }
+
+  /// Unbinds [deckId] from its media scope and deletes that scope's
+  /// `media_files` rows when no other deck references it.
+  Future<void> unbindDeck(int deckId) async {
+    final scopeId = await scopeIdForDeck(deckId);
+    await db.backend.delete('deck_media_scopes', 'deck_id', deckId);
+    if (scopeId != null) {
+      await _deleteScopeIfUnreferenced(scopeId);
+    }
+  }
+
+  Future<void> _deleteScopeIfUnreferenced(int scopeId) async {
+    final remaining = await db.backend.query(
+      'deck_media_scopes',
+      whereColumn: 'scope_id',
+      whereValue: scopeId,
+    );
+    if (remaining.isEmpty) {
+      await db.backend.delete('media_files', 'scope_id', scopeId);
+    }
+  }
+
+  /// Deletes unreferenced blob files under `<mediaDirectory>/_blobs`
+  /// and removes empty shard subdirectories. Never touches legacy flat
+  /// files outside `_blobs`.
+  Future<int> pruneUnreferencedBlobs(Directory mediaDirectory) async {
+    final blobsRoot = Directory('${mediaDirectory.path}/$blobsDirName');
+    if (!await blobsRoot.exists()) return 0;
+
+    final scopeRows = await db.backend.query('deck_media_scopes');
+    final activeScopes = <int>{};
+    for (final row in scopeRows) {
+      final scopeId = row['scope_id'] as int?;
+      if (scopeId != null) activeScopes.add(scopeId);
+    }
+
+    final referencedPaths = <String>{};
+    if (activeScopes.isNotEmpty) {
+      final mediaRows = await db.backend.query('media_files');
+      for (final row in mediaRows) {
+        final scopeId = row['scope_id'] as int?;
+        final storagePath = row['storage_path'] as String?;
+        if (scopeId != null &&
+            activeScopes.contains(scopeId) &&
+            storagePath != null &&
+            storagePath.isNotEmpty) {
+          referencedPaths.add(storagePath.replaceAll(r'\', '/'));
+        }
+      }
+    }
+
+    final normalizedRoot = blobsRoot.path
+        .replaceAll(r'\', '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    final prefix = '$normalizedRoot/';
+    final dirs = <Directory>[];
+    var pruned = 0;
+
+    await for (final entity
+        in blobsRoot.list(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        final normalizedFile = entity.path.replaceAll(r'\', '/');
+        if (!normalizedFile.startsWith(prefix)) continue;
+        final rel = '$blobsDirName/${normalizedFile.substring(prefix.length)}';
+        if (!referencedPaths.contains(rel)) {
+          await entity.delete();
+          pruned++;
+        }
+      } else if (entity is Directory) {
+        dirs.add(entity);
+      }
+    }
+
+    dirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+    for (final dir in dirs) {
+      if (await dir.exists() && await dir.list(followLinks: false).isEmpty) {
+        await dir.delete();
+      }
+    }
+
+    return pruned;
+  }
 }

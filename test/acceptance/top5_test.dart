@@ -89,12 +89,13 @@ Future<({Card card, Note note, NoteType noteType})> _firstCard(
 }
 
 /// Renders question + answer sides; both must build cleanly.
-void _assertRenders(
-    Card card, Note note, NoteType noteType, Directory mediaDir) {
+Future<void> _assertRenders(AnkiDatabase db, Card card, Note note,
+    NoteType noteType, Directory mediaDir) async {
+  final mediaMap = await DeckMediaRepository(db).mediaMapForDeck(card.did);
   final renderer = CardRenderer(card,
       note: note,
       noteType: noteType,
-      mediaStore: MediaStore(directory: mediaDir));
+      mediaStore: MediaStore(directory: mediaDir, mediaMap: mediaMap));
   final question = renderer.load();
   expect(renderer.loadError, isNull);
   expect(question, isNotEmpty);
@@ -120,14 +121,16 @@ void main() {
     expect(deck.report.mediaAudio, 7512);
     expect(deck.report.failed, 0);
     final first = await _firstCard(deck.db);
-    _assertRenders(
-        first.card, first.note, first.noteType, deck.mediaDir);
+    await _assertRenders(
+        deck.db, first.card, first.note, first.noteType, deck.mediaDir);
   }, skip: _skipIfMissing('gre.apkg'), timeout: const Timeout(Duration(minutes: 10)));
 
   test('gre review smoke: grading persists a revlog', () async {
     final deck = await _import('gre.apkg');
     final first = await _firstCard(deck.db);
     final decks = await DeckRepository(deck.db).getAll();
+    final mediaMap =
+        await DeckMediaRepository(deck.db).mediaMapForDeck(first.card.did);
     final session = ReviewSession(
       db: deck.db,
       deck: decks.first,
@@ -135,7 +138,7 @@ void main() {
         ReviewEntry(
             card: first.card, note: first.note, noteType: first.noteType)
       ],
-      mediaStore: MediaStore(directory: deck.mediaDir),
+      mediaStore: MediaStore(directory: deck.mediaDir, mediaMap: mediaMap),
     );
     addTearDown(() async {
       await session.close();
@@ -155,8 +158,8 @@ void main() {
     expect(deck.report.mediaImages, 3589);
     expect(deck.report.failed, 0);
     final first = await _firstCard(deck.db);
-    _assertRenders(
-        first.card, first.note, first.noteType, deck.mediaDir);
+    await _assertRenders(
+        deck.db, first.card, first.note, first.noteType, deck.mediaDir);
   }, skip: _skipIfMissing('essential.apkg'), timeout: const Timeout(Duration(minutes: 15)));
 
   test('jlpt imports with published counts, subdecks, missing tolerated',
@@ -215,8 +218,8 @@ void main() {
       final noteType = await NoteTypeRepository(deck.db)
           .getById(note!.mid * 1000 + card.ord);
       expect(noteType, isNotNull);
-      _assertRenders(
-          card, note, noteType!, deck.mediaDir);
+      await _assertRenders(
+          deck.db, card, note, noteType!, deck.mediaDir);
     }
   }, skip: _skipIfMissing('jlpt.apkg'), timeout: const Timeout(Duration(minutes: 15)));
 
@@ -226,8 +229,8 @@ void main() {
     expect(deck.report.mediaAudio, 5491);
     expect(deck.report.failed, 0);
     final first = await _firstCard(deck.db);
-    _assertRenders(
-        first.card, first.note, first.noteType, deck.mediaDir);
+    await _assertRenders(
+        deck.db, first.card, first.note, first.noteType, deck.mediaDir);
   }, skip: _skipIfMissing('kaoyan.apkg'), timeout: const Timeout(Duration(minutes: 10)));
 
   test('french custom template interactions render', () async {
@@ -255,10 +258,12 @@ void main() {
           !noteType.afmt.contains('ShowExs')) {
         continue;
       }
+      final mediaMap =
+          await DeckMediaRepository(deck.db).mediaMapForDeck(card.did);
       final renderer = CardRenderer(card,
           note: note,
           noteType: noteType,
-          mediaStore: MediaStore(directory: deck.mediaDir));
+          mediaStore: MediaStore(directory: deck.mediaDir, mediaMap: mediaMap));
       answer = renderer.load(showAnswer: true);
       answerTemplateCss = noteType.css;
       expect(renderer.loadError, isNull);
@@ -291,10 +296,12 @@ void main() {
       final noteType = await NoteTypeRepository(deck.db)
           .getById(note.mid * 1000 + card.ord);
       if (noteType == null || noteType.name != 'French Verbs') continue;
+      final mediaMap =
+          await DeckMediaRepository(deck.db).mediaMapForDeck(card.did);
       final renderer = CardRenderer(card,
           note: note,
           noteType: noteType,
-          mediaStore: MediaStore(directory: deck.mediaDir));
+          mediaStore: MediaStore(directory: deck.mediaDir, mediaMap: mediaMap));
       verbAnswer = renderer.load(showAnswer: true);
       expect(renderer.loadError, isNull);
       break;

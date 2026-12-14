@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 
 import '../data/anki_database.dart';
@@ -95,14 +96,16 @@ class ImportReport {
 ///   (delete + insert inside the transaction), so re-import is an
 ///   upsert on every backend, not backend-dependent behavior.
 /// - Media is staged, never written directly: extracted files land
-///   in a temporary staging directory next to [mediaDirectory].
-///   A basename collision — against a file already in
-///   [mediaDirectory], or twice within the package — with different
-///   bytes fails clearly with [ImportException] before any
-///   database write; identical bytes are a no-op. Staged files move
-///   into place only after the database transaction commits, and
-///   staging is deleted on any failure, so a failed import leaves
-///   no partial state in either the store or the media directory.
+///   in a temporary staging directory next to [mediaDirectory] using
+///   content-addressed blob paths (`_blobs/<sha256[:2]>/<sha256>[.ext]`),
+///   with per-import deck scopes recorded in `deck_media_scopes` /
+///   `media_files`. A basename appearing twice within one package with
+///   different bytes fails clearly with [ImportException] before any
+///   database write; cross-deck basename collisions keep each deck's
+///   own content isolated, and identical bytes deduplicate to one blob.
+///   Staged blobs move into place only after the database transaction
+///   commits, and staging is deleted on any failure, so a failed import
+///   leaves no partial state in either the store or the media directory.
 ///   Imports into one media directory are assumed serialized.
 /// - zstd-compressed collections (`.anki21b`, or zstd magic bytes)
 ///   are detected and rejected with a clear [ImportException] in
@@ -134,10 +137,10 @@ class ApkgImporter {
     final staging = await _createStaging();
     try {
       final media = await _stageMedia(archive, manifest, staging);
-      await _checkCollisions(staging, media.filenames);
+      await _checkBlobTargets(media.blobsToCommit);
       final report = await db.transaction(
           () => _importRows(source, media, manifest));
-      await _commitMedia(staging, media.filenames);
+      await _commitMedia(staging, media.blobsToCommit);
       return report;
     } on ImportException {
       rethrow;
@@ -242,11 +245,22 @@ class ApkgImporter {
     }
   }
 
-  /// Extracts manifest media into [staging] (never directly into
-  /// [mediaDirectory]). Returns the staged filenames plus the
-  /// missing/audio/image counts. A basename appearing twice in one
-  /// package with different bytes fails clearly; identical bytes
-  /// are staged (and counted) once.
+  static final RegExp _safeExtensionPattern = RegExp(r'^[a-z0-9]{1,10}$');
+
+  static String _blobStoragePath(String hash, String filename) {
+    final dot = filename.lastIndexOf('.');
+    final rawExt = dot > 0 && dot < filename.length - 1
+        ? filename.substring(dot + 1).toLowerCase()
+        : '';
+    final ext = _safeExtensionPattern.hasMatch(rawExt) ? '.$rawExt' : '';
+    return '${DeckMediaRepository.blobsDirName}/${hash.substring(0, 2)}/$hash$ext';
+  }
+
+  /// Extracts manifest media into [staging] as content-addressed blobs
+  /// (never directly into [mediaDirectory]). Returns the filename ->
+  /// blob-path map, blobs needing commit, and missing/audio/image
+  /// counts. A basename appearing twice in one package with different
+  /// bytes fails clearly; identical bytes are deduplicated.
   Future<_MediaResult> _stageMedia(
       Archive archive, MediaManifest manifest, Directory staging) async {
     final byName = <String, ArchiveFile>{};
@@ -258,7 +272,11 @@ class ApkgImporter {
     var missing = 0;
     var audio = 0;
     var images = 0;
-    final filenames = <String>[];
+    final seenHashByFilename = <String, String>{};
+    final mediaEntries = <String, String>{};
+    final blobsToCommit = <String, int>{};
+    final createdShardDirs = <String>{};
+
     for (final entry in sorted) {
       final file = byName['${entry.key}'];
       if (file == null) {
@@ -267,23 +285,42 @@ class ApkgImporter {
       }
       final filename = _sanitizeFilename(entry.value);
       final bytes = file.content as List<int>;
-      final target = File('${staging.path}/$filename');
-      if (await target.exists()) {
-        // Same basename twice in one package.
-        final existing = await target.readAsBytes();
-        if (!_bytesEqual(existing, bytes)) {
+      final hash = sha256.convert(bytes).toString();
+      final prevHash = seenHashByFilename[filename];
+      if (prevHash != null) {
+        if (prevHash != hash) {
           throw ImportException(
               'Media filename collision in package: $filename maps '
               'to different content.');
         }
         continue;
       }
-      try {
-        await target.writeAsBytes(bytes);
-      } on FileSystemException catch (e) {
-        throw ImportException('Cannot stage media file $filename: $e');
+      seenHashByFilename[filename] = hash;
+
+      final storagePath = _blobStoragePath(hash, filename);
+      mediaEntries[filename] = storagePath;
+
+      final existingTarget = File('${mediaDirectory.path}/$storagePath');
+      final alreadyPresent = await existingTarget.exists() &&
+          await existingTarget.length() == bytes.length;
+      if (!alreadyPresent && !blobsToCommit.containsKey(storagePath)) {
+        final stagedFile = File('${staging.path}/$storagePath');
+        final shardRel = '${DeckMediaRepository.blobsDirName}/${hash.substring(0, 2)}';
+        if (createdShardDirs.add(shardRel)) {
+          try {
+            await stagedFile.parent.create(recursive: true);
+          } on FileSystemException catch (e) {
+            throw ImportException('Cannot stage media file $filename: $e');
+          }
+        }
+        try {
+          await stagedFile.writeAsBytes(bytes);
+        } on FileSystemException catch (e) {
+          throw ImportException('Cannot stage media file $filename: $e');
+        }
+        blobsToCommit[storagePath] = bytes.length;
       }
-      filenames.add(filename);
+
       switch (classifyMedia(filename)) {
         case MediaKind.audio:
           audio++;
@@ -294,73 +331,79 @@ class ApkgImporter {
       }
     }
     return _MediaResult(
-        missingMedia: missing,
-        mediaAudio: audio,
-        mediaImages: images,
-        filenames: filenames);
+      missingMedia: missing,
+      mediaAudio: audio,
+      mediaImages: images,
+      mediaEntries: mediaEntries,
+      blobsToCommit: blobsToCommit,
+    );
   }
 
-  /// Pre-transaction guard: a staged file whose target already
-  /// exists in [mediaDirectory] with different bytes fails the
-  /// import clearly, before any database write. Identical bytes
-  /// are a no-op (the commit step skips them). A target that is a
-  /// directory rather than a file also fails clearly.
-  Future<void> _checkCollisions(
-      Directory staging, List<String> filenames) async {
-    for (final filename in filenames) {
-      final target = File('${mediaDirectory.path}/$filename');
-      if (await target.exists()) {
-        final existing = await target.readAsBytes();
-        final staged =
-            await File('${staging.path}/$filename').readAsBytes();
-        if (!_bytesEqual(existing, staged)) {
-          throw ImportException(
-              'Media file $filename already exists with different '
-              'content; refusing to overwrite.');
-        }
-      } else if (await Directory('${mediaDirectory.path}/$filename')
-          .exists()) {
+  /// Pre-transaction guard: verifies that `_blobs`, its shard paths,
+  /// and target blob paths do not collide with incompatible filesystem
+  /// entries (e.g. a file where a directory is expected or vice versa).
+  Future<void> _checkBlobTargets(Map<String, int> blobsToCommit) async {
+    if (blobsToCommit.isEmpty) return;
+    if (await File('${mediaDirectory.path}/${DeckMediaRepository.blobsDirName}')
+        .exists()) {
+      throw const ImportException(
+          'Media blobs path collides with an existing file.');
+    }
+    final checkedShards = <String>{};
+    for (final storagePath in blobsToCommit.keys) {
+      final slash = storagePath.lastIndexOf('/');
+      final shardRel = storagePath.substring(0, slash);
+      if (checkedShards.add(shardRel) &&
+          await File('${mediaDirectory.path}/$shardRel').exists()) {
         throw ImportException(
-            'Media file $filename collides with an existing '
-            'directory.');
+            'Media shard $shardRel collides with an existing file.');
+      }
+      if (await Directory('${mediaDirectory.path}/$storagePath').exists()) {
+        throw ImportException(
+            'Media blob $storagePath collides with an existing directory.');
       }
     }
   }
 
-  /// Moves staged files into [mediaDirectory]. Runs only after the
-  /// database transaction has committed. Files whose target already
-  /// exists were verified byte-identical by [_checkCollisions] and
-  /// are skipped. Rename is atomic on the same filesystem (staging
-  /// is a sibling of [mediaDirectory]); the copy fallback covers
-  /// exotic cross-filesystem cases.
+  /// Moves staged blobs into `<mediaDirectory>/_blobs`. Runs only after
+  /// the database transaction has committed. Blobs already present with
+  /// matching size are skipped. Rename is atomic on the same filesystem;
+  /// copy fallback covers exotic cross-filesystem cases.
   Future<void> _commitMedia(
-      Directory staging, List<String> filenames) async {
-    for (final filename in filenames) {
-      final target = File('${mediaDirectory.path}/$filename');
-      if (await target.exists()) {
-        continue;
-      }
-      final staged = File('${staging.path}/$filename');
-      try {
-        await staged.rename(target.path);
-      } on FileSystemException {
+      Directory staging, Map<String, int> blobsToCommit) async {
+    if (blobsToCommit.isEmpty) return;
+    final committedTargets = <File>[];
+    final ensuredShards = <String>{};
+    try {
+      for (final entry in blobsToCommit.entries) {
+        final storagePath = entry.key;
+        final expectedLength = entry.value;
+        final target = File('${mediaDirectory.path}/$storagePath');
+        if (await target.exists() && await target.length() == expectedLength) {
+          continue;
+        }
+        final slash = storagePath.lastIndexOf('/');
+        final shardRel = storagePath.substring(0, slash);
+        if (ensuredShards.add(shardRel)) {
+          await target.parent.create(recursive: true);
+        }
+        final staged = File('${staging.path}/$storagePath');
         try {
+          await staged.rename(target.path);
+        } on FileSystemException {
           await staged.copy(target.path);
           await staged.delete();
-        } on FileSystemException catch (e) {
-          throw ImportException(
-              'Cannot commit media file $filename: $e');
         }
+        committedTargets.add(target);
       }
+    } catch (e) {
+      for (final file in committedTargets) {
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
+      throw ImportException('Cannot commit media blobs: $e');
     }
-  }
-
-  bool _bytesEqual(List<int> a, List<int> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
   }
 
   /// Strips any directory part so a manifest filename can never
@@ -432,6 +475,7 @@ class ApkgImporter {
       importedNotes++;
     }
 
+    final importedCardDeckIds = <int>{};
     for (final card in source.cards) {
       final noteKnown = packageNoteIds.contains(card.nid) ||
           await noteRepo.getById(card.nid) != null;
@@ -447,7 +491,27 @@ class ApkgImporter {
         await db.backend.delete('cards', 'id', card.id);
       }
       await cardRepo.insert(card);
+      importedCardDeckIds.add(card.did);
       importedCards++;
+    }
+
+    final scopeDeckIds = <int>{};
+    for (final deck in source.decks) {
+      final id = deck.id;
+      if (id == null) continue;
+      if (id == 1 &&
+          deck.name == 'Default' &&
+          !importedCardDeckIds.contains(1)) {
+        continue;
+      }
+      scopeDeckIds.add(id);
+    }
+    scopeDeckIds.addAll(importedCardDeckIds);
+    if (scopeDeckIds.isNotEmpty) {
+      await DeckMediaRepository(db).bindImportMedia(
+        deckIds: scopeDeckIds,
+        mediaEntries: media.mediaEntries,
+      );
     }
 
     for (final entry in source.revlogs) {
@@ -487,16 +551,19 @@ class _MediaResult {
     required this.missingMedia,
     required this.mediaAudio,
     required this.mediaImages,
-    required this.filenames,
+    required this.mediaEntries,
+    required this.blobsToCommit,
   });
 
   final int missingMedia;
   final int mediaAudio;
   final int mediaImages;
 
-  /// Sanitized basenames actually staged (unique; a basename
-  /// appearing twice with identical bytes is staged once).
-  final List<String> filenames;
+  /// Sanitized basename -> relative blob path (`_blobs/<shard>/<sha256>[.ext]`).
+  final Map<String, String> mediaEntries;
+
+  /// Relative blob path -> expected byte length for blobs staged in temp.
+  final Map<String, int> blobsToCommit;
 }
 
 /// Rows parsed out of the source collection. Reading happens against

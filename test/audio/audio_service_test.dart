@@ -12,11 +12,18 @@ import 'package:memojourney/media/media_store.dart';
 /// production backend (AudioplayersBackend) on device.
 class FakePlayer implements AudioPlayerBackend {
   final List<Uri> played = [];
+  final List<Uri> playedAndWaited = [];
   bool stopped = false;
 
   @override
   Future<void> play(Uri uri) async {
     played.add(uri);
+  }
+
+  @override
+  Future<void> playAndWait(Uri uri) async {
+    played.add(uri);
+    playedAndWaited.add(uri);
   }
 
   @override
@@ -121,6 +128,17 @@ void main() {
     expect(service.missingCounts.total, 1);
     expect(service.missingCounts.word, 0);
     expect(service.missingCounts.example, 0);
+  });
+
+  test('playFileAndWait delegates to playAndWait and handles missing files',
+      () async {
+    final store = MediaStore(files: {'word.mp3'});
+    final player = FakePlayer();
+    final service = AudioService(store: store, player: player);
+    expect(await service.playFileAndWait('word.mp3'), isTrue);
+    expect(await service.playFileAndWait('gone.mp3'), isFalse);
+    expect(player.playedAndWaited, hasLength(1));
+    expect(service.missingCounts.total, 1);
   });
 
   test('session bridge playAudio plays through the audio service',

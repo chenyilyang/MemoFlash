@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,6 +27,8 @@ import 'package:memojourney/translation/translation_service.dart';
 import 'package:memojourney/translation/translation_settings.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 import 'package:webview_flutter/webview_flutter.dart';
+// ignore: depend_on_referenced_packages
+import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 /// Test page host: renders the page HTML as text instead of a real
 /// WebView (no platform views under `flutter test`). The production
@@ -62,6 +65,8 @@ Note testNote() => Note(id: 1, mid: 1, flds: 'afraid\x1f害怕');
 /// duplicated here).
 class FakePlayer implements AudioPlayerBackend {
   final List<Uri> played = [];
+  int stopCount = 0;
+  Completer<void>? pendingWait;
 
   @override
   Future<void> play(Uri uri) async {
@@ -69,7 +74,22 @@ class FakePlayer implements AudioPlayerBackend {
   }
 
   @override
-  Future<void> stop() async {}
+  Future<void> playAndWait(Uri uri) async {
+    played.add(uri);
+    final wait = pendingWait;
+    if (wait != null) {
+      await wait.future;
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCount++;
+    final wait = pendingWait;
+    if (wait != null && !wait.isCompleted) {
+      wait.complete();
+    }
+  }
 
   @override
   Future<void> dispose() async {}
@@ -1040,6 +1060,344 @@ void main() {
     );
   });
 
+  group('Autoplay trigger chain (first card, grade, reveal, mute, live settings)',
+      () {
+    Future<(ReviewSession, FakePlayer, AudioSettingsStore)>
+        buildTwoCardSoundSession({
+      AudioSettings settings = const AudioSettings(),
+      List<String> files = const [
+        'word.mp3',
+        'example.mp3',
+        'word2.mp3',
+        'example2.mp3',
+      ],
+    }) async {
+      for (final name in files) {
+        await File('${mediaDir.path}/$name').writeAsString('');
+      }
+      final player = FakePlayer();
+      final settingsStore = AudioSettingsStore()..update(settings);
+      final store = MediaStore(directory: mediaDir);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final n1 = soundNote();
+      final n2 = Note(
+        id: 2,
+        mid: 1,
+        flds: 'brave [sound:word2.mp3]\x1f勇敢 [sound:example2.mp3]',
+      );
+      await NoteRepository(db).insert(n1);
+      await NoteRepository(db).insert(n2);
+      await NoteTypeRepository(db).insert(soundNoteType());
+      const c2 = Card(
+        id: 2,
+        nid: 2,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      await CardRepository(db).insert(refCard());
+      await CardRepository(db).insert(c2);
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(
+            card: refCard(),
+            note: n1,
+            noteType: soundNoteType(),
+          ),
+          ReviewEntry(
+            card: c2,
+            note: n2,
+            noteType: soundNoteType(),
+          ),
+        ],
+        mediaStore: store,
+        audioService: AudioService(
+          store: store,
+          player: player,
+          settingsStore: settingsStore,
+        ),
+      );
+      addTearDown(() async {
+        await session.close();
+      });
+      return (session, player, settingsStore);
+    }
+
+    testWidgets(
+        'hidden hostVisible defers first-card autoplay until visible and reflects latest settings',
+        (tester) async {
+      final built = await tester.runAsync(
+        () => buildTwoCardSoundSession(
+          settings: const AudioSettings(autoplayWord: false),
+        ),
+      );
+      final (session, player, settingsStore) = built!;
+      final hostVisible = ValueNotifier<bool>(false);
+      addTearDown(hostVisible.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewPage(
+            session: session,
+            pageHost: testHost,
+            hostVisible: hostVisible,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(player.played, isEmpty);
+
+      // User turns autoplayWord on in Settings before switching to Review tab.
+      settingsStore.update(const AudioSettings(autoplayWord: true));
+      hostVisible.value = true;
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3'],
+      );
+
+      // Switching away stops playback; returning to the same ungraded card
+      // does not redundantly replay.
+      hostVisible.value = false;
+      await tester.pumpAndSettle();
+      expect(player.stopCount, 1);
+      hostVisible.value = true;
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3'],
+      );
+    });
+
+    testWidgets(
+        'widget flow: first card -> reveal -> grade next card -> mid-session live settings',
+        (tester) async {
+      final built = await tester.runAsync(
+        () => buildTwoCardSoundSession(
+          settings: const AudioSettings(
+            autoplayWord: true,
+            autoplayExample: false,
+          ),
+        ),
+      );
+      final (session, player, settingsStore) = built!;
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3'],
+      );
+
+      // Mid-session setting change: enable answer-side autoplay before reveal.
+      settingsStore.update(
+        const AudioSettings(autoplayWord: true, autoplayExample: true),
+      );
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3', 'example.mp3'],
+      );
+
+      // Grade to next card: stops previous audio and autoplays card 2 question.
+      await tester.tap(find.text('良好'));
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3', 'example.mp3', 'word2.mp3'],
+      );
+
+      // Mid-session mute before revealing card 2 suppresses answer autoplay.
+      settingsStore.update(
+        const AudioSettings(
+          autoplayWord: true,
+          autoplayExample: true,
+          muted: true,
+        ),
+      );
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3', 'example.mp3', 'word2.mp3'],
+      );
+    });
+
+    testWidgets(
+        'mute suppresses all autoplay (first card, reveal, next card) while manual tap still plays',
+        (tester) async {
+      final built = await tester.runAsync(
+        () => buildTwoCardSoundSession(
+          settings: const AudioSettings(
+            autoplayWord: true,
+            autoplayExample: true,
+            muted: true,
+          ),
+        ),
+      );
+      final (session, player, _) = built!;
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session, pageHost: testHost)),
+      );
+      await tester.pumpAndSettle();
+      expect(player.played, isEmpty);
+
+      await tester.tap(find.text('显示答案'));
+      await tester.pumpAndSettle();
+      expect(player.played, isEmpty);
+
+      // Manual tap via bridge still plays when muted.
+      final reply = await tester.runAsync(
+        () => session.bridge.request({'type': 'playAudio', 'src': 'word.mp3'}),
+      );
+      expect(reply?['status'], 'ok');
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3'],
+      );
+
+      await tester.tap(find.text('良好'));
+      await tester.pumpAndSettle();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['word.mp3'],
+      );
+    });
+
+    test('bridge submitAnswer reveals and autoplays answer-side sounds',
+        () async {
+      final (session, player) = await buildSoundSession(
+        mediaDir: mediaDir,
+        settings: const AudioSettings(autoplayExample: true),
+      );
+      final reply = await session.bridge.request({
+        'type': 'submitAnswer',
+        'value': 'afraid',
+      });
+      expect(reply['status'], 'ok');
+      await flushMicrotasks();
+      expect(session.revealed, isTrue);
+      expect(session.typedAnswer, 'afraid');
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['example.mp3'],
+      );
+    });
+
+    test('multi-sound answer sequence waits between tracks and cancels on grade',
+        () async {
+      await File('${mediaDir.path}/ex1.mp3').writeAsString('');
+      await File('${mediaDir.path}/ex2.mp3').writeAsString('');
+      await File('${mediaDir.path}/word2.mp3').writeAsString('');
+      final player = FakePlayer()..pendingWait = Completer<void>();
+      final settingsStore = AudioSettingsStore()
+        ..update(const AudioSettings(autoplayWord: true, autoplayExample: true));
+      final store = MediaStore(directory: mediaDir);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final n1 = Note(
+        id: 1,
+        mid: 1,
+        flds: 'afraid\x1f[sound:ex1.mp3] [sound:ex2.mp3]',
+      );
+      final n2 = soundNote2();
+      await NoteRepository(db).insert(n1);
+      await NoteRepository(db).insert(n2);
+      await NoteTypeRepository(db).insert(soundNoteType());
+      await CardRepository(db).insert(refCard());
+      const c2 = Card(
+        id: 2,
+        nid: 2,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      await CardRepository(db).insert(c2);
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(card: refCard(), note: n1, noteType: soundNoteType()),
+          ReviewEntry(card: c2, note: n2, noteType: soundNoteType()),
+        ],
+        mediaStore: store,
+        audioService: AudioService(
+          store: store,
+          player: player,
+          settingsStore: settingsStore,
+        ),
+      );
+      addTearDown(session.close);
+
+      session.reveal();
+      await flushMicrotasks();
+      // First answer sound is playing and awaiting completion; ex2 has not started yet.
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['ex1.mp3'],
+      );
+
+      // Grading mid-sequence stops/cancels ex2 and plays card 2's word2.mp3.
+      await session.grade(Rating.good);
+      await flushMicrotasks();
+      expect(
+        player.played.map((u) => u.pathSegments.last),
+        ['ex1.mp3', 'word2.mp3'],
+      );
+    });
+
+    test('HTML-escaped filenames autoplay and missing files skip cleanly with media server running',
+        () async {
+      await File('${mediaDir.path}/rock&roll.mp3').writeAsString('');
+      final player = FakePlayer();
+      final store = MediaStore(directory: mediaDir);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final note = Note(
+        id: 1,
+        mid: 1,
+        flds: 'rock [sound:rock&roll.mp3] [sound:missing.mp3]\x1fmeaning',
+      );
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(card: refCard(), note: note, noteType: soundNoteType()),
+        ],
+        mediaStore: store,
+        audioService: AudioService(
+          store: store,
+          player: player,
+          settingsStore: AudioSettingsStore(),
+        ),
+      );
+      addTearDown(session.close);
+      await session.start();
+
+      expect(session.questionSounds(), ['rock&roll.mp3']);
+      await session.autoplayQuestion();
+      expect(
+        player.played.map((u) => Uri.decodeComponent(u.pathSegments.last)),
+        ['rock&roll.mp3'],
+      );
+      expect(session.audioService.missingCounts.total, 0);
+    });
+  });
+
   test('Again on a relearning card restarts the lapse', () async {
     const lapsed = Card(
       id: 1,
@@ -1948,6 +2306,582 @@ void main() {
       expect(showAnswerRect.bottom, lessThanOrEqualTo(667.0 - 300.0));
     });
   });
+
+  group('Media server recovery & foreground resume re-render', () {
+    test(
+        'long dwell followed by grading/reveal restarts unhealthy media server onto a working port without double grading',
+        () async {
+      await File('${mediaDir.path}/pic1.png').writeAsBytes([1, 2, 3]);
+      await File('${mediaDir.path}/pic2.png').writeAsBytes([4, 5, 6]);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final noteType = NoteType(
+        id: 1000,
+        name: 'Pic',
+        qfmt: '<img src="{{Pic}}">',
+        afmt: '{{FrontSide}}<hr><img src="{{BackPic}}">',
+        css: '',
+        fieldNames: const ['Pic', 'BackPic'],
+      );
+      final note1 = Note(id: 1, mid: 1, flds: 'pic1.png\x1fpic2.png');
+      final note2 = Note(id: 2, mid: 1, flds: 'pic2.png\x1fpic1.png');
+      const card1 = Card(
+        id: 1,
+        nid: 1,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      const card2 = Card(
+        id: 2,
+        nid: 2,
+        did: 1,
+        ord: 0,
+        due: 1,
+        ivl: 1,
+        type: 2,
+        queue: 2,
+        stability: 1.0,
+        difficulty: 5.0,
+      );
+      await NoteTypeRepository(db).insert(noteType);
+      await NoteRepository(db).insert(note1);
+      await NoteRepository(db).insert(note2);
+      await CardRepository(db).insert(card1);
+      await CardRepository(db).insert(card2);
+
+      final store = MediaStore(directory: mediaDir);
+      var healthy = true;
+      final server = LocalMediaServer(store, healthProbe: (_) async => healthy);
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(card: card1, note: note1, noteType: noteType),
+          ReviewEntry(card: card2, note: note2, noteType: noteType),
+        ],
+        mediaStore: store,
+        mediaServer: server,
+      );
+      addTearDown(() async => session.close());
+
+      await session.start();
+      final port1 = session.mediaBaseUri!.port;
+
+      // Simulate server socket dying while lingering on card 1 question side.
+      healthy = false;
+      var notifyCount = 0;
+      session.addListener(() => notifyCount++);
+      session.reveal();
+      await flushMicrotasks();
+      final port2 = session.mediaBaseUri!.port;
+      expect(port2, isNot(port1));
+      expect(session.revealed, isTrue);
+      expect(notifyCount, greaterThanOrEqualTo(2));
+
+      // Simulate server becoming unhealthy again before advancing to card 2.
+      healthy = false;
+      await session.grade(Rating.good);
+      final port3 = session.mediaBaseUri!.port;
+      expect(port3, isNot(port2));
+      expect(session.current?.card.id, 2);
+      expect(session.reviewedCount, 1);
+      expect(session.grades, hasLength(1));
+      expect(session.grades.single.cardId, 1);
+      expect(session.grades.single.rating, Rating.good);
+
+      // Verify card 2's image URI points to the recovered server port and
+      // the server stays healthy on the new port. (TestWidgetsFlutterBinding
+      // blocks real HttpClient sockets with status 400 in this file; full
+      // loopback byte streaming is verified in test/media/media_store_test.dart.)
+      expect(session.isServerRunning, isTrue);
+      expect(session.mediaBaseUri!.resolve('pic2.png').port, port3);
+      expect(
+        session.renderQuestion(),
+        contains('pic2.png'),
+      );
+    });
+
+    testWidgets(
+        'resuming from background recovers media server, preserves state and avoids duplicate autoplay',
+        (tester) async {
+      File('${mediaDir.path}/word.mp3').writeAsStringSync('');
+      File('${mediaDir.path}/pic.png').writeAsBytesSync([9, 8, 7]);
+      final player = FakePlayer();
+      final store = MediaStore(directory: mediaDir);
+      var healthy = true;
+      final server = LocalMediaServer(store, healthProbe: (_) async => healthy);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final card = refCard();
+      final note = Note(
+        id: 1,
+        mid: 1,
+        flds: 'afraid [sound:word.mp3]\x1f<img src="pic.png">',
+      );
+      final noteType = soundNoteType();
+      await NoteTypeRepository(db).insert(noteType);
+      await NoteRepository(db).insert(note);
+      await CardRepository(db).insert(card);
+
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [ReviewEntry(card: card, note: note, noteType: noteType)],
+        mediaStore: store,
+        mediaServer: server,
+        audioService: AudioService(store: store, player: player),
+      );
+      addTearDown(() async => session.close());
+      await tester.runAsync(() => session.start());
+      final initialPort = session.mediaBaseUri!.port;
+
+      var hostBuildCount = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewPage(
+            session: session,
+            pageHost: (context, html, bridge) {
+              hostBuildCount++;
+              return SingleChildScrollView(child: Text(html));
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(player.played, hasLength(1));
+
+      // Flip to answer side with typed answer, then background the app while
+      // the media server dies.
+      session.reveal(typedAnswer: 'affraid');
+      await tester.pumpAndSettle();
+      final buildsBeforeBackground = hostBuildCount;
+
+      healthy = false;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      await tester.runAsync(() async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pumpAndSettle();
+
+      expect(session.mediaBaseUri!.port, isNot(initialPort));
+      expect(hostBuildCount, greaterThan(buildsBeforeBackground));
+      expect(session.current?.card.id, card.id);
+      expect(session.revealed, isTrue);
+      expect(session.typedAnswer, 'affraid');
+      expect(session.reviewedCount, 0);
+      expect(session.grades, isEmpty);
+      expect(player.played, hasLength(1));
+    });
+
+    testWidgets(
+        'backgrounding while tab is hidden defers resume recovery until tab becomes visible',
+        (tester) async {
+      final store = MediaStore(directory: mediaDir);
+      var healthy = true;
+      final server = LocalMediaServer(store, healthProbe: (_) async => healthy);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [
+          ReviewEntry(
+            card: refCard(),
+            note: testNote(),
+            noteType: plainNoteType(),
+          ),
+        ],
+        mediaStore: store,
+        mediaServer: server,
+      );
+      addTearDown(() async => session.close());
+      await tester.runAsync(() => session.start());
+      final initialPort = session.mediaBaseUri!.port;
+
+      final visible = ValueNotifier<bool>(false);
+      addTearDown(visible.dispose);
+      // Note: session tearDown must close directly without tester.runAsync.
+      var hostBuildCount = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewPage(
+            session: session,
+            hostVisible: visible,
+            pageHost: (context, html, bridge) {
+              hostBuildCount++;
+              return SingleChildScrollView(child: Text(html));
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final buildsBefore = hostBuildCount;
+
+      healthy = false;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      // Still hidden -> not yet recovered.
+      expect(session.mediaBaseUri!.port, initialPort);
+      expect(hostBuildCount, buildsBefore);
+
+      // Switching back to the review tab triggers deferred recovery.
+      await tester.runAsync(() async {
+        visible.value = true;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pumpAndSettle();
+      expect(session.mediaBaseUri!.port, isNot(initialPort));
+      expect(hostBuildCount, greaterThan(buildsBefore));
+    });
+
+    testWidgets(
+        '_WebViewHost recovers from WebContent termination, image error, and preserves input draft across resume',
+        (tester) async {
+      final fakePlatform = _FakeWebViewPlatform();
+      WebViewPlatform.instance = fakePlatform;
+      addTearDown(() {
+        fakePlatform.failCreation = true;
+      });
+
+      File('${mediaDir.path}/pic.png').writeAsBytesSync([1, 2, 3]);
+      File('${mediaDir.path}/word.mp3').writeAsStringSync('');
+      final player = FakePlayer();
+      final store = MediaStore(directory: mediaDir);
+      var healthy = true;
+      final server = LocalMediaServer(store, healthProbe: (_) async => healthy);
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      final noteType = NoteType(
+        id: 1000,
+        name: 'TypePic',
+        qfmt: '{{type:Word}}<img src="pic.png">[sound:word.mp3]',
+        afmt: '{{FrontSide}}<hr>{{Meaning}}',
+        css: '',
+        fieldNames: const ['Word', 'Meaning'],
+      );
+      final note = Note(id: 1, mid: 1, flds: 'afraid\x1f害怕');
+      final card = refCard();
+      await NoteTypeRepository(db).insert(noteType);
+      await NoteRepository(db).insert(note);
+      await CardRepository(db).insert(card);
+
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: _FakeReviewTranslator(),
+        languageIdBackend: _FakeReviewLangId(),
+        cacheStore: InMemoryTranslationCache(),
+        networkStatusProvider: _FakeReviewNetwork(NetworkConnectionType.wifi),
+      );
+      await tester.runAsync(() => translationService.ensureAvailabilityChecked());
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'Test'),
+        entries: [ReviewEntry(card: card, note: note, noteType: noteType)],
+        mediaStore: store,
+        mediaServer: server,
+        audioService: AudioService(store: store, player: player),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+      await tester.runAsync(() => session.start());
+      final initialPort = session.mediaBaseUri!.port;
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session)),
+      );
+      await tester.pumpAndSettle();
+
+      final controller = fakePlatform.lastController!;
+      expect(controller.loadedHtmls, hasLength(1));
+      expect(controller.loadedBaseUrls.single, session.mediaBaseUri.toString());
+
+      // Finish initial load -> runtime & translation injection scripts run.
+      controller.delegate!.triggerPageFinished('http://127.0.0.1:$initialPort/');
+      await tester.pump();
+      await tester.pump();
+      expect(
+        controller.executedJs.any((js) => js.contains('window.__mjHostRuntime')),
+        isTrue,
+      );
+      expect(
+        controller.executedJs.any((js) => js.contains('window.__mjTranslate')),
+        isTrue,
+      );
+
+      // Verify audio bridge channel works.
+      controller.emitChannelMessage(
+        'MemoBridgeChannel',
+        jsonEncode({'type': 'playAudio', 'src': 'word.mp3'}),
+      );
+      await tester.pump();
+      expect(player.played.length, greaterThanOrEqualTo(2));
+
+      // Record user's unsubmitted draft input via MemoHostChannel.
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({'type': 'draftInput', 'value': 'affr'}),
+      );
+      expect(session.typedAnswer, isNull);
+
+      // 1. Simulate WebContent process termination -> schedules recovery reload.
+      healthy = false;
+      final loadsBeforeTermination = controller.loadedHtmls.length;
+      controller.delegate!.triggerWebResourceError(
+        const WebResourceError(
+          errorCode: 2,
+          description: 'WebContent process terminated',
+          errorType: WebResourceErrorType.webContentProcessTerminated,
+          isForMainFrame: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+      final portAfterTermination = session.mediaBaseUri!.port;
+      expect(portAfterTermination, isNot(initialPort));
+      expect(controller.loadedHtmls.length, greaterThan(loadsBeforeTermination));
+      expect(
+        controller.loadedBaseUrls.last,
+        session.mediaBaseUri.toString(),
+      );
+
+      // Re-finishing load restores the draft input and re-injects translation.
+      controller.executedJs.clear();
+      controller.delegate!
+          .triggerPageFinished('http://127.0.0.1:$portAfterTermination/');
+      await tester.pump();
+      await tester.pump();
+      expect(
+        controller.executedJs.any((js) => js.contains('"affr"')),
+        isTrue,
+      );
+      expect(
+        controller.executedJs.any((js) => js.contains('window.__mjTranslate')),
+        isTrue,
+      );
+      expect(session.revealed, isFalse);
+
+      // 2. Simulate missing/external image errors -> must NOT restart server.
+      final loadsBeforeIgnore = controller.loadedHtmls.length;
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({'type': 'mediaError', 'src': 'nonexistent.png'}),
+      );
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({'type': 'mediaError', 'src': 'https://example.com/a.png'}),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(session.mediaBaseUri!.port, portAfterTermination);
+      expect(controller.loadedHtmls.length, loadsBeforeIgnore);
+
+      // 3. Simulate local existing image error -> force restarts server & reloads,
+      // and caps retries so repeated errors cannot loop indefinitely.
+      healthy = true;
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({
+          'type': 'mediaError',
+          'src': 'http://127.0.0.1:$portAfterTermination/pic.png',
+        }),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+      final portAfterMediaError1 = session.mediaBaseUri!.port;
+      expect(portAfterMediaError1, isNot(portAfterTermination));
+      expect(controller.loadedHtmls.length, greaterThan(loadsBeforeIgnore));
+      expect(controller.loadedBaseUrls.last, session.mediaBaseUri.toString());
+
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({
+          'type': 'mediaError',
+          'src': 'http://127.0.0.1:$portAfterMediaError1/pic.png',
+        }),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+      final portAfterMediaError2 = session.mediaBaseUri!.port;
+      expect(portAfterMediaError2, isNot(portAfterMediaError1));
+      final loadsAfterMediaRetry2 = controller.loadedHtmls.length;
+
+      // Third media error on the same card/render is capped (no loop).
+      controller.emitChannelMessage(
+        'MemoHostChannel',
+        jsonEncode({
+          'type': 'mediaError',
+          'src': 'http://127.0.0.1:$portAfterMediaError2/pic.png',
+        }),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(session.mediaBaseUri!.port, portAfterMediaError2);
+      expect(controller.loadedHtmls.length, loadsAfterMediaRetry2);
+
+      // 4. Simulate background -> foreground resume -> reloads and keeps draft.
+      final loadsBeforeResume = controller.loadedHtmls.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+      expect(controller.loadedHtmls.length, greaterThan(loadsBeforeResume));
+      controller.executedJs.clear();
+      controller.delegate!
+          .triggerPageFinished('http://127.0.0.1:$portAfterMediaError2/');
+      await tester.pump();
+      await tester.pump();
+      expect(controller.executedJs.any((js) => js.contains('"affr"')), isTrue);
+      expect(session.reviewedCount, 0);
+      expect(session.grades, isEmpty);
+    });
+  });
+}
+
+class _FakeWebViewPlatform extends WebViewPlatform {
+  bool failCreation = false;
+  _FakePlatformWebViewController? lastController;
+
+  @override
+  PlatformWebViewController createPlatformWebViewController(
+    PlatformWebViewControllerCreationParams params,
+  ) {
+    if (failCreation) {
+      throw UnimplementedError('WebView unavailable');
+    }
+    final controller = _FakePlatformWebViewController(params);
+    lastController = controller;
+    return controller;
+  }
+
+  @override
+  PlatformNavigationDelegate createPlatformNavigationDelegate(
+    PlatformNavigationDelegateCreationParams params,
+  ) {
+    return _FakePlatformNavigationDelegate(params);
+  }
+
+  @override
+  PlatformWebViewWidget createPlatformWebViewWidget(
+    PlatformWebViewWidgetCreationParams params,
+  ) {
+    return _FakePlatformWebViewWidget(params);
+  }
+}
+
+class _FakePlatformWebViewWidget extends PlatformWebViewWidget {
+  _FakePlatformWebViewWidget(super.params) : super.implementation();
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.expand();
+}
+
+class _FakePlatformNavigationDelegate extends PlatformNavigationDelegate {
+  _FakePlatformNavigationDelegate(super.params) : super.implementation();
+
+  PageEventCallback? _onPageFinished;
+  WebResourceErrorCallback? _onWebResourceError;
+
+  @override
+  Future<void> setOnNavigationRequest(
+    NavigationRequestCallback onNavigationRequest,
+  ) async {}
+
+  @override
+  Future<void> setOnPageStarted(PageEventCallback onPageStarted) async {}
+
+  @override
+  Future<void> setOnPageFinished(PageEventCallback onPageFinished) async {
+    _onPageFinished = onPageFinished;
+  }
+
+  @override
+  Future<void> setOnHttpError(HttpResponseErrorCallback onHttpError) async {}
+
+  @override
+  Future<void> setOnProgress(ProgressCallback onProgress) async {}
+
+  @override
+  Future<void> setOnWebResourceError(
+    WebResourceErrorCallback onWebResourceError,
+  ) async {
+    _onWebResourceError = onWebResourceError;
+  }
+
+  @override
+  Future<void> setOnUrlChange(UrlChangeCallback onUrlChange) async {}
+
+  @override
+  Future<void> setOnHttpAuthRequest(
+    HttpAuthRequestCallback onHttpAuthRequest,
+  ) async {}
+
+  @override
+  Future<void> setOnSSlAuthError(SslAuthErrorCallback onSslAuthError) async {}
+
+  void triggerPageFinished(String url) {
+    _onPageFinished?.call(url);
+  }
+
+  void triggerWebResourceError(WebResourceError error) {
+    _onWebResourceError?.call(error);
+  }
+}
+
+class _FakePlatformWebViewController extends PlatformWebViewController {
+  _FakePlatformWebViewController(super.params) : super.implementation();
+
+  _FakePlatformNavigationDelegate? delegate;
+  final Map<String, void Function(JavaScriptMessage)> channels = {};
+  final List<String> loadedHtmls = [];
+  final List<String?> loadedBaseUrls = [];
+  final List<String> executedJs = [];
+
+  @override
+  Future<void> setJavaScriptMode(JavaScriptMode javaScriptMode) async {}
+
+  @override
+  Future<void> setBackgroundColor(Color color) async {}
+
+  @override
+  Future<void> setPlatformNavigationDelegate(
+    PlatformNavigationDelegate handler,
+  ) async {
+    delegate = handler as _FakePlatformNavigationDelegate;
+  }
+
+  @override
+  Future<void> addJavaScriptChannel(
+    JavaScriptChannelParams javaScriptChannelParams,
+  ) async {
+    channels[javaScriptChannelParams.name] =
+        javaScriptChannelParams.onMessageReceived;
+  }
+
+  @override
+  Future<void> loadHtmlString(String html, {String? baseUrl}) async {
+    loadedHtmls.add(html);
+    loadedBaseUrls.add(baseUrl);
+  }
+
+  @override
+  Future<void> runJavaScript(String javaScript) async {
+    executedJs.add(javaScript);
+  }
+
+  void emitChannelMessage(String channelName, String message) {
+    channels[channelName]?.call(JavaScriptMessage(message: message));
+  }
 }
 
 class _FakeReviewNetwork implements NetworkStatusProvider {

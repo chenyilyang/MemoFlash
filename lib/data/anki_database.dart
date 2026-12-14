@@ -106,6 +106,22 @@ CREATE TABLE IF NOT EXISTS meta (
   value INTEGER NOT NULL
 )''';
 
+  /// Per-scope media filename -> relative blob storage path mappings.
+  static const String mediaFiles = '''
+CREATE TABLE IF NOT EXISTS media_files (
+  scope_id INTEGER NOT NULL,
+  filename TEXT NOT NULL,
+  storage_path TEXT NOT NULL,
+  PRIMARY KEY (scope_id, filename)
+)''';
+
+  /// Maps each imported deck id to its active media scope.
+  static const String deckMediaScopes = '''
+CREATE TABLE IF NOT EXISTS deck_media_scopes (
+  deck_id INTEGER PRIMARY KEY,
+  scope_id INTEGER NOT NULL
+)''';
+
   static const List<String> all = [
     notes,
     cards,
@@ -115,6 +131,8 @@ CREATE TABLE IF NOT EXISTS meta (
     notetypes,
     deckConfigs,
     meta,
+    mediaFiles,
+    deckMediaScopes,
   ];
 }
 

@@ -173,6 +173,7 @@ class ReviewSession extends ChangeNotifier {
         _config = config ?? const DeckConfig(),
         _revlogsByCard = revlogsByCard ?? {},
         _translationService = translationService {
+    _serverManaged = _mediaServer.isRunning;
     this.audioService =
         audioService ?? AudioService(store: mediaStore);
     if (translationService != null) {
@@ -187,13 +188,11 @@ class ReviewSession extends ChangeNotifier {
       );
     }
     bridge = Bridge(
-      onPlayAudio: (src) => this.audioService.playFile(src),
-      onSubmitAnswer: (value) {
-        _translationController?.invalidate();
-        _typedAnswer = value;
-        _revealed = true;
-        notifyListeners();
+      onPlayAudio: (src) {
+        _autoplayToken++;
+        return this.audioService.playFile(src).then((_) {});
       },
+      onSubmitAnswer: submitAnswer,
       onTranslateRegister: _translationController?.handleRegister,
       onTranslateRequest: _translationController?.handleRequest,
     );
@@ -313,7 +312,11 @@ class ReviewSession extends ChangeNotifier {
       }
       entries.add(ReviewEntry(card: card, note: note, noteType: noteType));
     }
-    final mediaStore = MediaStore(directory: mediaDirectory);
+    final mediaMap = await DeckMediaRepository(db).mediaMapForDeck(deckId);
+    final mediaStore = MediaStore(
+      directory: mediaDirectory,
+      mediaMap: mediaMap,
+    );
     final session = ReviewSession(
       db: db,
       deck: deck,
@@ -442,6 +445,16 @@ class ReviewSession extends ChangeNotifier {
   final List<GradeRecord> _grades = [];
   int _skippedCount = 0;
   bool _grading = false;
+  bool _serverManaged = false;
+  bool _closed = false;
+  int _autoplayToken = 0;
+  int? _lastAutoplayedQuestionIndex;
+
+  /// Whether question-side autoplay has already been triggered for
+  /// the current card index (prevents redundant replay when toggling
+  /// visibility back to the review tab).
+  bool get hasAutoplayedCurrentQuestion =>
+      !isComplete && _lastAutoplayedQuestionIndex == _index;
 
   /// Queue entries (in review order). Exposed for tests and Task 9.
   List<ReviewEntry> get entries => List.unmodifiable(_entries);
@@ -488,13 +501,39 @@ class ReviewSession extends ChangeNotifier {
   /// direct-constructed sessions start explicitly. Safe to call
   /// twice.
   Future<void> start() async {
+    if (_closed) return;
+    _serverManaged = true;
     await _mediaServer.start();
     notifyListeners();
+  }
+
+  /// Ensures the managed loopback media server is running and
+  /// healthy, restarting it on a fresh port if needed. No-op when
+  /// the session was closed, uses a non-directory store, or never
+  /// started its server.
+  Future<bool> ensureMediaServerRunning({
+    bool forceRestart = false,
+    bool notify = true,
+  }) async {
+    if (_closed || mediaStore.directory == null) return false;
+    if (!_serverManaged && !_mediaServer.isRunning) return false;
+    final changed = await _mediaServer.ensureRunning(
+      forceRestart: forceRestart,
+    );
+    if (_closed) {
+      await _mediaServer.stop();
+      return false;
+    }
+    if (changed && notify) {
+      notifyListeners();
+    }
+    return changed;
   }
 
   /// Stops the media server (idempotent). Called when the review
   /// session ends; does not close the database.
   Future<void> stopServer() async {
+    _serverManaged = false;
     await _mediaServer.stop();
     notifyListeners();
   }
@@ -502,6 +541,9 @@ class ReviewSession extends ChangeNotifier {
   /// Ends the session: stops the server, disposes the audio
   /// backend, and closes the database.
   Future<void> close() async {
+    _closed = true;
+    _serverManaged = false;
+    _autoplayToken++;
     _translationController?.invalidate();
     _onPushTranslationScript = null;
     await _mediaServer.stop();
@@ -595,12 +637,13 @@ class ReviewSession extends ChangeNotifier {
   }
 
   /// Template sounds rendered on the current card's question
-  /// side, in template order. Files whose media is missing render
-  /// as greyed `data-missing` buttons and are skipped: autoplaying
-  /// them would only inflate the miss counts.
+  /// side, in template order. Files whose media is missing are
+  /// skipped via [MediaStore.exists] (non-counting probe) so
+  /// autoplaying them never inflates miss counts, even when
+  /// [LocalMediaServer] is running.
   List<String> questionSounds() {
     if (current == null) return [];
-    return _soundNames(renderQuestion());
+    return _soundNames(renderQuestion()).where(mediaStore.exists).toList();
   }
 
   /// Template sounds rendered on the current card's answer side
@@ -609,22 +652,64 @@ class ReviewSession extends ChangeNotifier {
   /// replay on reveal). Missing files are skipped, as above.
   List<String> answerSounds() {
     if (current == null) return [];
-    final question = questionSounds().toSet();
+    final question = _soundNames(renderQuestion()).toSet();
     return _soundNames(renderAnswer())
-        .where((name) => !question.contains(name))
+        .where((name) => !question.contains(name) && mediaStore.exists(name))
         .toList();
   }
 
   static final _soundButtonPattern =
-      RegExp(r'<button[^>]*data-sound="([^"]+)"[^>]*>');
+      RegExp(r'''<[a-zA-Z][^>]*\bdata-sound=(?:"([^"]+)"|'([^']+)')[^>]*>''');
+
+  static String _unescapeHtmlAttr(String value) => value
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&amp;', '&');
 
   static List<String> _soundNames(String html) {
     final names = <String>[];
     for (final match in _soundButtonPattern.allMatches(html)) {
       if (match.group(0)!.contains('data-missing')) continue;
-      names.add(match.group(1)!);
+      final raw = match.group(1) ?? match.group(2);
+      if (raw == null || raw.isEmpty) continue;
+      final unescaped = _unescapeHtmlAttr(raw);
+      if (unescaped.isNotEmpty) names.add(unescaped);
     }
     return names;
+  }
+
+  /// Cancels any in-flight autoplay sequence and stops the audio player.
+  /// Never throws.
+  Future<void> stopAutoplay() async {
+    _autoplayToken++;
+    try {
+      await audioService.stop();
+    } catch (_) {
+      // A backend failure never breaks review.
+    }
+  }
+
+  Future<void> _playAutoplaySequence(List<String> sounds, Track track) async {
+    final token = ++_autoplayToken;
+    if (!audioService.settings.shouldAutoplay(track) || sounds.isEmpty) return;
+    for (var i = 0; i < sounds.length; i++) {
+      if (token != _autoplayToken ||
+          !audioService.settings.shouldAutoplay(track)) {
+        return;
+      }
+      final isLast = i == sounds.length - 1;
+      try {
+        if (isLast) {
+          await audioService.playFile(sounds[i]);
+        } else {
+          await audioService.playFileAndWait(sounds[i]);
+        }
+      } catch (_) {
+        // A backend failure never breaks review.
+      }
+    }
   }
 
   /// Plays the current card's question-side sounds in template
@@ -633,49 +718,41 @@ class ReviewSession extends ChangeNotifier {
   /// missing file is a no-op ([AudioService.playFile]) and a
   /// backend failure must not break the review session.
   Future<void> autoplayQuestion() async {
-    if (!audioService.settings.shouldAutoplay(Track.word)) return;
-    for (final name in questionSounds()) {
-      try {
-        await audioService.playFile(name);
-      } catch (_) {
-        // A backend failure never breaks review.
-      }
-    }
+    if (isComplete || !audioService.settings.shouldAutoplay(Track.word)) return;
+    _lastAutoplayedQuestionIndex = _index;
+    await _playAutoplaySequence(questionSounds(), Track.word);
   }
 
   /// Plays the current card's answer-side sounds in template
   /// order, when the example autoplay switch allows it (gated by
   /// mute). Never throws, as above.
   Future<void> autoplayAnswer() async {
-    if (!audioService.settings.shouldAutoplay(Track.example)) return;
-    for (final name in answerSounds()) {
-      try {
-        await audioService.playFile(name);
-      } catch (_) {
-        // A backend failure never breaks review.
-      }
+    if (isComplete || !audioService.settings.shouldAutoplay(Track.example)) {
+      return;
     }
+    await _playAutoplaySequence(answerSounds(), Track.example);
   }
 
   /// Reveals the answer side, optionally with a typed answer
   /// (from the bridge's `submitAnswer` channel).
   void reveal({String? typedAnswer}) {
     if (isComplete) return;
+    final wasRevealed = _revealed;
+    _autoplayToken++;
     _translationController?.invalidate();
     _typedAnswer = typedAnswer ?? _typedAnswer;
     _revealed = true;
     notifyListeners();
-    unawaited(autoplayAnswer());
+    unawaited(
+      ensureMediaServerRunning().catchError((Object _) => false),
+    );
+    if (!wasRevealed) {
+      unawaited(autoplayAnswer());
+    }
   }
 
   /// Records a bridge-submitted answer: reveals with it.
-  void submitAnswer(String value) {
-    _translationController?.invalidate();
-    _typedAnswer = value;
-    _revealed = true;
-    notifyListeners();
-    unawaited(autoplayAnswer());
-  }
+  void submitAnswer(String value) => reveal(typedAnswer: value);
 
   /// Grades the current card, persists the card + revlog, and
   /// advances. See the class doc for the Again/relearning and
@@ -689,6 +766,7 @@ class ReviewSession extends ChangeNotifier {
     _grading = true;
     notifyListeners();
     try {
+      await stopAutoplay();
       await _grade(entry, rating);
     } finally {
       _grading = false;
@@ -798,6 +876,13 @@ class ReviewSession extends ChangeNotifier {
     }
     _entries[_index] = entry.copyWith(card: updated);
     _grades.add(GradeRecord(cardId: card.id, rating: rating));
+    if (_index + 1 < _entries.length) {
+      try {
+        await ensureMediaServerRunning(notify: false);
+      } catch (_) {
+        // Media server check never blocks grading or card advancement.
+      }
+    }
     _index++;
     _revealed = false;
     _typedAnswer = null;
@@ -861,12 +946,28 @@ class ReviewPage extends StatefulWidget {
   State<ReviewPage> createState() => _ReviewPageState();
 }
 
-class _ReviewPageState extends State<ReviewPage> {
+class _ReviewPageState extends State<ReviewPage> with WidgetsBindingObserver {
   Future<bool>? _pendingCellularConfirm;
+  bool _needsResumeRecovery = false;
+  DateTime? _inactiveSince;
+  bool _resumeRecoveryInFlight = false;
+  int _resumeRenderVersion = 0;
+  static const Duration _inactiveRecoveryThreshold = Duration(seconds: 10);
+
+  bool get _isVisible => widget.hostVisible?.value ?? true;
+
+  void _maybeAutoplayCurrentQuestion() {
+    if (!_isVisible) return;
+    final session = widget.session;
+    if (session.isComplete || session.revealed) return;
+    if (session.hasAutoplayedCurrentQuestion) return;
+    unawaited(session.autoplayQuestion());
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.hostVisible?.addListener(_onHostVisibleChanged);
     // The widget does NOT manage server lifecycle: the session
     // owner starts the server (open() does) and stops it on
@@ -877,10 +978,10 @@ class _ReviewPageState extends State<ReviewPage> {
     // URLs, so the page still renders.
     widget.session.addListener(_onSessionChanged);
     widget.session.setCellularDownloadConfirmer(_confirmCellularDownload);
-    // First card showing: autoplay its question-side sounds
-    // (ruling R14). Sessions whose fixtures carry no sounds, or
-    // whose word switch is off, no-op here.
-    unawaited(widget.session.autoplayQuestion());
+    // First card showing: autoplay its question-side sounds only
+    // when visible (ruling R14). When hosted inside IndexedStack
+    // while hidden, _onHostVisibleChanged triggers it on tab entry.
+    _maybeAutoplayCurrentQuestion();
   }
 
   @override
@@ -893,17 +994,75 @@ class _ReviewPageState extends State<ReviewPage> {
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_onSessionChanged);
       oldWidget.session.setCellularDownloadConfirmer(null);
+      unawaited(oldWidget.session.stopAutoplay());
+      _needsResumeRecovery = false;
+      _inactiveSince = null;
       widget.session.addListener(_onSessionChanged);
       widget.session.setCellularDownloadConfirmer(_confirmCellularDownload);
+      _maybeAutoplayCurrentQuestion();
+    } else if (oldWidget.hostVisible != widget.hostVisible) {
+      if (_isVisible) {
+        _maybeAutoplayCurrentQuestion();
+      } else {
+        unawaited(widget.session.stopAutoplay());
+      }
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.hostVisible?.removeListener(_onHostVisibleChanged);
     widget.session.removeListener(_onSessionChanged);
     widget.session.setCellularDownloadConfirmer(null);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        _needsResumeRecovery = true;
+        _inactiveSince = null;
+      case AppLifecycleState.inactive:
+        _inactiveSince ??= DateTime.now();
+      case AppLifecycleState.resumed:
+        final inactiveSince = _inactiveSince;
+        _inactiveSince = null;
+        final longInactive = inactiveSince != null &&
+            DateTime.now().difference(inactiveSince) >=
+                _inactiveRecoveryThreshold;
+        if (_needsResumeRecovery || longInactive) {
+          if (_isVisible) {
+            _needsResumeRecovery = false;
+            unawaited(_recoverAfterResume());
+          } else {
+            _needsResumeRecovery = true;
+          }
+        }
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
+
+  Future<void> _recoverAfterResume() async {
+    if (_resumeRecoveryInFlight || !mounted || widget.session.isComplete) {
+      return;
+    }
+    _resumeRecoveryInFlight = true;
+    try {
+      await widget.session.ensureMediaServerRunning(notify: false);
+    } catch (_) {
+      // Best-effort: still re-render the WebView below.
+    } finally {
+      _resumeRecoveryInFlight = false;
+    }
+    if (!mounted || !_isVisible || widget.session.isComplete) return;
+    widget.session.invalidateTranslationInjection();
+    setState(() {
+      _resumeRenderVersion++;
+    });
   }
 
   Future<bool> _confirmCellularDownload(List<TranslateLanguage> missingModels) {
@@ -1032,7 +1191,17 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   void _onHostVisibleChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_isVisible) {
+      _maybeAutoplayCurrentQuestion();
+      if (_needsResumeRecovery) {
+        _needsResumeRecovery = false;
+        unawaited(_recoverAfterResume());
+      }
+    } else {
+      unawaited(widget.session.stopAutoplay());
+    }
+    setState(() {});
   }
 
   void _onSessionChanged() {
@@ -1219,10 +1388,19 @@ class _ReviewPageState extends State<ReviewPage> {
         session.revealed ? session.renderAnswer() : session.renderQuestion();
     final host = widget.pageHost;
     if (host != null) return host(context, html, session.bridge);
+    final cardKey =
+        '${session.current?.card.id ?? session.reviewedCount}-${session.revealed ? 'a' : 'q'}';
     return _WebViewHost(
       html: html,
       bridge: session.bridge,
       baseUri: session.mediaBaseUri,
+      cardKey: cardKey,
+      isRevealed: session.revealed,
+      reloadToken: _resumeRenderVersion,
+      mediaExists: session.mediaStore.exists,
+      onEnsureMediaServer: () => session.ensureMediaServerRunning(),
+      onRecoverMedia: () =>
+          session.ensureMediaServerRunning(forceRestart: true),
       translationService: session.translationService,
       beginTranslationInjection: session.beginTranslationInjection,
       canInjectTranslation: session.canInjectTranslationForCurrentCard,
@@ -1457,6 +1635,12 @@ class _WebViewHost extends StatefulWidget {
     required this.html,
     required this.bridge,
     required this.baseUri,
+    required this.cardKey,
+    required this.isRevealed,
+    required this.reloadToken,
+    this.mediaExists,
+    this.onEnsureMediaServer,
+    this.onRecoverMedia,
     this.translationService,
     this.beginTranslationInjection,
     this.canInjectTranslation,
@@ -1466,6 +1650,12 @@ class _WebViewHost extends StatefulWidget {
   final String html;
   final Bridge bridge;
   final Uri? baseUri;
+  final String cardKey;
+  final bool isRevealed;
+  final int reloadToken;
+  final bool Function(String filename)? mediaExists;
+  final Future<bool> Function()? onEnsureMediaServer;
+  final Future<bool> Function()? onRecoverMedia;
   final TranslationService? translationService;
   final String? Function({required void Function(String js) onPushScript})?
       beginTranslationInjection;
@@ -1477,11 +1667,23 @@ class _WebViewHost extends StatefulWidget {
 }
 
 class _WebViewHostState extends State<_WebViewHost> {
+  static const int _maxMediaRecoveryAttempts = 2;
+  static const int _maxWebViewRecoveryAttempts = 3;
+
   // Null when no WebView platform implementation exists (e.g.
   // Linux desktop builds): creation below catches that failure
   // and build() renders the friendly fallback card instead of
   // letting the platform assertion red-screen the review page.
   WebViewController? _controller;
+  int _loadGeneration = 0;
+  int _mediaRecoveryAttempts = 0;
+  bool _mediaRecoveryInFlight = false;
+  int _webViewRecoveryAttempts = 0;
+  bool _webViewRecoveryInFlight = false;
+  bool _recreatedControllerForCurrentLoad = false;
+  String? _draftInput;
+  double? _scrollY;
+  Timer? _recoveryTimer;
 
   @override
   void initState() {
@@ -1489,6 +1691,11 @@ class _WebViewHostState extends State<_WebViewHost> {
     widget.translationService?.settingsStore
         .addListener(_onTargetLanguageChanged);
     widget.translationService?.addListener(_onTranslationServiceChanged);
+    _controller = _createController();
+    _load();
+  }
+
+  WebViewController? _createController() {
     // Platform-branch autoplay configuration (brief Step 3; NOT a
     // 1:1 flag mapping — see the class doc):
     // - iOS: creation params with an empty
@@ -1510,7 +1717,8 @@ class _WebViewHostState extends State<_WebViewHost> {
             ..setBackgroundColor(AppTheme.card)
             ..setNavigationDelegate(
               NavigationDelegate(
-                onPageFinished: (_) => unawaited(_injectTranslation()),
+                onPageFinished: (_) => _onPageFinished(),
+                onWebResourceError: _onWebResourceError,
               ),
             )
             ..addJavaScriptChannel(
@@ -1525,6 +1733,12 @@ class _WebViewHostState extends State<_WebViewHost> {
                   // Malformed page messages never break the session.
                 }
               },
+            )
+            ..addJavaScriptChannel(
+              'MemoHostChannel',
+              onMessageReceived: (message) {
+                _handleHostMessage(message.message);
+              },
             );
       final platform = controller.platform;
       if (platform is AndroidWebViewController) {
@@ -1532,13 +1746,12 @@ class _WebViewHostState extends State<_WebViewHost> {
         unawaited(platform.setUseWideViewPort(true));
         unawaited(controller.enableZoom(false));
       }
-      _controller = controller;
-      _load();
+      return controller;
     } catch (_) {
       // No platform implementation (or a stub that refuses
       // creation): _controller stays null and build() shows the
       // fallback card. Raw exception text never reaches the screen.
-      _controller = null;
+      return null;
     }
   }
 
@@ -1553,14 +1766,31 @@ class _WebViewHostState extends State<_WebViewHost> {
           .addListener(_onTargetLanguageChanged);
       widget.translationService?.addListener(_onTranslationServiceChanged);
     }
+    if (oldWidget.cardKey != widget.cardKey) {
+      _draftInput = null;
+      _scrollY = null;
+      _mediaRecoveryAttempts = 0;
+      _webViewRecoveryAttempts = 0;
+      _recreatedControllerForCurrentLoad = false;
+      _recoveryTimer?.cancel();
+      _webViewRecoveryInFlight = false;
+    } else if (oldWidget.reloadToken != widget.reloadToken) {
+      _mediaRecoveryAttempts = 0;
+      _webViewRecoveryAttempts = 0;
+      _recreatedControllerForCurrentLoad = false;
+      _recoveryTimer?.cancel();
+      _webViewRecoveryInFlight = false;
+    }
     if (oldWidget.html != widget.html ||
-        oldWidget.baseUri != widget.baseUri) {
+        oldWidget.baseUri != widget.baseUri ||
+        oldWidget.reloadToken != widget.reloadToken) {
       _load();
     }
   }
 
   @override
   void dispose() {
+    _recoveryTimer?.cancel();
     widget.translationService?.settingsStore
         .removeListener(_onTargetLanguageChanged);
     widget.translationService?.removeListener(_onTranslationServiceChanged);
@@ -1577,13 +1807,207 @@ class _WebViewHostState extends State<_WebViewHost> {
     unawaited(_injectTranslation());
   }
 
+  void _onPageFinished() {
+    if (!mounted || _controller == null) return;
+    _installHostRuntime();
+    unawaited(_injectTranslation());
+  }
+
+  void _onWebResourceError(WebResourceError error) {
+    if (!mounted) return;
+    // Ignore cancelled navigations (e.g. fast card flip replacing an in-flight load).
+    if (error.errorCode == -999) return;
+    final terminated =
+        error.errorType == WebResourceErrorType.webContentProcessTerminated;
+    if (!terminated && error.isForMainFrame != true) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle == AppLifecycleState.paused ||
+        lifecycle == AppLifecycleState.hidden) {
+      // Avoid reloading while backgrounded (iOS may kill the new
+      // WebContent process again); ReviewPage triggers resume recovery.
+      return;
+    }
+    _scheduleWebViewRecovery();
+  }
+
+  void _scheduleWebViewRecovery() {
+    if (_webViewRecoveryInFlight ||
+        _webViewRecoveryAttempts >= _maxWebViewRecoveryAttempts) {
+      return;
+    }
+    _webViewRecoveryInFlight = true;
+    _webViewRecoveryAttempts++;
+    _recoveryTimer?.cancel();
+    _recoveryTimer = Timer(const Duration(milliseconds: 50), () {
+      unawaited(_runWebViewRecovery());
+    });
+  }
+
+  Future<void> _runWebViewRecovery() async {
+    final loadGenBefore = _loadGeneration;
+    try {
+      try {
+        await (widget.onEnsureMediaServer?.call() ?? Future<bool>.value(false));
+      } catch (_) {
+        // Still reload the WebView even if health check threw.
+      }
+      if (!mounted) return;
+      if (_loadGeneration == loadGenBefore) {
+        _load();
+      }
+    } finally {
+      _webViewRecoveryInFlight = false;
+    }
+  }
+
+  void _handleHostMessage(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, Object?>) return;
+      switch (decoded['type']) {
+        case 'draftInput':
+          final value = decoded['value'];
+          if (!widget.isRevealed && value is String) {
+            _draftInput = value;
+          }
+        case 'scroll':
+          final y = decoded['y'];
+          if (y is num && y.isFinite) {
+            _scrollY = y.toDouble();
+          }
+        case 'mediaError':
+          final src = decoded['src'];
+          if (src is String) {
+            unawaited(_handleMediaError(src));
+          }
+      }
+    } catch (_) {
+      // Malformed host messages never break the session.
+    }
+  }
+
+  static String? _extractLocalMediaFilename(String rawSrc) {
+    final trimmed = rawSrc.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return null;
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null) return null;
+    if (parsed.hasScheme) {
+      final scheme = parsed.scheme.toLowerCase();
+      if (scheme == 'http' || scheme == 'https') {
+        final host = parsed.host.toLowerCase();
+        if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
+          return null;
+        }
+      } else if (scheme != 'file') {
+        return null;
+      }
+    }
+    final segments = parsed.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty) return null;
+    try {
+      return Uri.decodeComponent(segments.last);
+    } catch (_) {
+      return segments.last;
+    }
+  }
+
+  Future<void> _handleMediaError(String rawSrc) async {
+    final filename = _extractLocalMediaFilename(rawSrc);
+    if (filename == null) return;
+    final exists = widget.mediaExists?.call(filename) ?? false;
+    if (!exists) return;
+    if (_mediaRecoveryInFlight ||
+        _mediaRecoveryAttempts >= _maxMediaRecoveryAttempts) {
+      return;
+    }
+    _mediaRecoveryInFlight = true;
+    _mediaRecoveryAttempts++;
+    final loadGenBefore = _loadGeneration;
+    try {
+      final restarted =
+          await (widget.onRecoverMedia?.call() ?? Future<bool>.value(false));
+      if (!mounted) return;
+      if (!restarted || _loadGeneration == loadGenBefore) {
+        _load();
+      }
+    } catch (_) {
+      if (mounted && _loadGeneration == loadGenBefore) {
+        _load();
+      }
+    } finally {
+      _mediaRecoveryInFlight = false;
+    }
+  }
+
+  void _installHostRuntime() {
+    final draftJson =
+        (!widget.isRevealed && _draftInput != null) ? jsonEncode(_draftInput) : 'null';
+    final scrollY = (_scrollY != null && _scrollY! > 0) ? _scrollY! : 0.0;
+    final js = '''
+(function(){
+  function postHost(msg){
+    try{
+      if(window.MemoHostChannel){window.MemoHostChannel.postMessage(JSON.stringify(msg));}
+    }catch(_){}
+  }
+  var savedDraft=$draftJson;
+  if(savedDraft!==null){
+    var input=document.querySelector('input.memo-type');
+    if(input&&input.value!==savedDraft){input.value=savedDraft;}
+  }
+  var savedScroll=$scrollY;
+  if(savedScroll>0){
+    try{window.scrollTo(0,savedScroll);}catch(_){}
+  }
+  if(!window.__mjHostRuntime){
+    window.__mjHostRuntime=true;
+    var reported=Object.create(null);
+    function reportImgError(img){
+      if(!img||img.tagName!=='IMG')return;
+      var src=img.getAttribute('src')||img.currentSrc||'';
+      if(!src||reported[src])return;
+      reported[src]=true;
+      postHost({type:'mediaError',src:src});
+    }
+    document.addEventListener('error',function(e){
+      var t=e&&e.target;
+      if(t&&t.tagName==='IMG'){reportImgError(t);}
+    },true);
+    document.addEventListener('input',function(e){
+      var t=e&&e.target;
+      if(t&&t.classList&&t.classList.contains('memo-type')){
+        postHost({type:'draftInput',value:String(t.value||'')});
+      }
+    },true);
+    var scrollTimer=null;
+    window.addEventListener('scroll',function(){
+      if(scrollTimer)return;
+      scrollTimer=setTimeout(function(){
+        scrollTimer=null;
+        var y=window.scrollY||window.pageYOffset||0;
+        postHost({type:'scroll',y:y});
+      },150);
+    },{passive:true});
+    var imgs=document.querySelectorAll('img');
+    for(var i=0;i<imgs.length;i++){
+      if(imgs[i].complete&&imgs[i].naturalWidth===0){reportImgError(imgs[i]);}
+    }
+  }
+})();
+''';
+    _runJsSafely(js);
+  }
+
   Future<void> _injectTranslation() async {
     final service = widget.translationService;
     if (service == null || !mounted || _controller == null) return;
+    final gen = _loadGeneration;
     final available = await service.ensureAvailabilityChecked();
+    if (!mounted || _controller == null || gen != _loadGeneration) return;
     final canInject = available &&
         await (widget.canInjectTranslation?.call() ?? Future<bool>.value(true));
-    if (!mounted || _controller == null) return;
+    if (!mounted || _controller == null || gen != _loadGeneration) return;
     if (!canInject) {
       widget.invalidateTranslationInjection?.call();
       _runJsSafely(Harmonization.cleanupTranslationScript());
@@ -1592,9 +2016,10 @@ class _WebViewHostState extends State<_WebViewHost> {
     final script = widget.beginTranslationInjection?.call(
       onPushScript: _runJsSafely,
     );
-    if (script != null && mounted) {
+    if (!mounted || gen != _loadGeneration) return;
+    if (script != null) {
       _runJsSafely(script);
-    } else if (mounted) {
+    } else {
       _runJsSafely(Harmonization.cleanupTranslationScript());
     }
   }
@@ -1611,11 +2036,34 @@ class _WebViewHostState extends State<_WebViewHost> {
     // and the uniform media base on Android.
     final controller = _controller;
     if (controller == null) return;
+    final gen = ++_loadGeneration;
     unawaited(
-      controller.loadHtmlString(
-        widget.html,
-        baseUrl: widget.baseUri?.toString(),
-      ),
+      controller
+          .loadHtmlString(
+            widget.html,
+            baseUrl: widget.baseUri?.toString(),
+          )
+          .catchError((Object _) {
+            if (!mounted ||
+                gen != _loadGeneration ||
+                _recreatedControllerForCurrentLoad) {
+              return;
+            }
+            _recreatedControllerForCurrentLoad = true;
+            final fresh = _createController();
+            if (fresh == null || !mounted) return;
+            setState(() {
+              _controller = fresh;
+            });
+            unawaited(
+              fresh
+                  .loadHtmlString(
+                    widget.html,
+                    baseUrl: widget.baseUri?.toString(),
+                  )
+                  .catchError((Object _) {}),
+            );
+          }),
     );
   }
 
