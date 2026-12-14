@@ -14,10 +14,12 @@ class Pressable extends StatefulWidget {
   const Pressable({
     super.key,
     required this.onTap,
+    this.onLongPress,
     required this.builder,
   });
 
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   final Widget Function(BuildContext context, bool pressed) builder;
 
@@ -42,6 +44,12 @@ class _PressableState extends State<Pressable> {
       onTapUp: widget.onTap == null ? null : (_) => _setPressed(false),
       onTapCancel: widget.onTap == null ? null : () => _setPressed(false),
       onTap: widget.onTap,
+      onLongPress: widget.onLongPress == null
+          ? null
+          : () {
+              _setPressed(false);
+              widget.onLongPress!.call();
+            },
       child: widget.builder(context, _pressed),
     );
   }

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart' as ap;
 import 'package:flutter/foundation.dart';
@@ -79,17 +81,104 @@ class AudioSettings {
 /// Holds the app's live audio settings. The service reads
 /// [settings] on every call, so a change made in the settings page
 /// applies to the next playback without rebuilding the session.
-/// Settings are in-memory in phase 1 (no persistence plugin is in
-/// the brief); persisting them is a follow-up, not a silent gap.
+///
+/// When [storageFileProvider] is supplied, settings are persisted to a JSON
+/// file atomically and loaded idempotently via [load]. Without a file provider,
+/// the store remains purely in-memory for tests.
 class AudioSettingsStore extends ChangeNotifier {
-  AudioSettings _settings = const AudioSettings();
+  AudioSettingsStore({
+    AudioSettings initial = const AudioSettings(),
+    Future<File> Function()? storageFileProvider,
+  })  : _settings = initial,
+        // ignore: prefer_initializing_formals
+        _storageFileProvider = storageFileProvider;
+
+  final Future<File> Function()? _storageFileProvider;
+  AudioSettings _settings;
+  bool _loaded = false;
+  Future<void>? _loadFuture;
+  int _version = 0;
+  Future<void> _persistQueue = Future<void>.value();
 
   AudioSettings get settings => _settings;
 
+  /// Whether [load] (or an explicit [update]) has completed.
+  bool get isLoaded => _loaded;
+
+  /// Waits for all pending disk writes to finish.
+  Future<void> flush() => _persistQueue;
+
+  /// Loads persisted audio settings from disk if available (idempotent).
+  /// Falls back to defaults when no file exists or its contents are corrupt.
+  Future<void> load() {
+    if (_loaded) return Future<void>.value();
+    return _loadFuture ??= _doLoad();
+  }
+
+  Future<void> _doLoad() async {
+    final startVersion = _version;
+    try {
+      final provider = _storageFileProvider;
+      if (provider != null) {
+        final file = await provider();
+        if (await file.exists()) {
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map<String, Object?> && _version == startVersion) {
+            final autoplayWord = decoded['autoplayWord'];
+            final autoplayExample = decoded['autoplayExample'];
+            final muted = decoded['muted'];
+            final updated = _settings.copyWith(
+              autoplayWord: autoplayWord is bool ? autoplayWord : null,
+              autoplayExample: autoplayExample is bool ? autoplayExample : null,
+              muted: muted is bool ? muted : null,
+            );
+            if (updated != _settings) {
+              _settings = updated;
+              notifyListeners();
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // Corrupt or inaccessible settings file falls back to defaults.
+    } finally {
+      _loaded = true;
+      _loadFuture = null;
+    }
+  }
+
   void update(AudioSettings settings) {
-    if (settings == _settings) return;
-    _settings = settings;
-    notifyListeners();
+    _version++;
+    _loaded = true;
+    final changed = settings != _settings;
+    if (changed) {
+      _settings = settings;
+      notifyListeners();
+    }
+    _schedulePersist(settings);
+  }
+
+  void _schedulePersist(AudioSettings snapshot) {
+    final provider = _storageFileProvider;
+    if (provider == null) return;
+    _persistQueue = _persistQueue.catchError((Object _) {}).then((_) async {
+      try {
+        final file = await provider();
+        await file.parent.create(recursive: true);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(
+          jsonEncode({
+            'autoplayWord': snapshot.autoplayWord,
+            'autoplayExample': snapshot.autoplayExample,
+            'muted': snapshot.muted,
+          }),
+          flush: true,
+        );
+        await tmp.rename(file.path);
+      } catch (_) {
+        // Persistence failure never breaks the in-memory session.
+      }
+    });
   }
 }
 

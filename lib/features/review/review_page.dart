@@ -209,6 +209,7 @@ class ReviewSession extends ChangeNotifier {
     AudioSettingsStore? settingsStore,
     TranslationService? translationService,
   }) async {
+    await settingsStore?.load();
     await Directory(File(dbPath).parent.path).create(recursive: true);
     final db = AnkiDatabase.openFile(dbPath);
     try {
@@ -225,29 +226,91 @@ class ReviewSession extends ChangeNotifier {
     }
   }
 
-  /// Opens a session for the first deck in the store, or null when
-  /// the store holds no decks (the loader shows its empty state).
+  /// Opens a session for the first deck with due/new cards in the store
+  /// (skipping 0-card or completed decks), falls back to a deck to render
+  /// the completion screen when all decks have 0 due cards, or returns null
+  /// when the store holds no decks.
   static Future<ReviewSession?> openFirstDeck({
     required String dbPath,
     required Directory mediaDirectory,
     AudioSettingsStore? settingsStore,
     TranslationService? translationService,
   }) async {
+    await settingsStore?.load();
     await Directory(File(dbPath).parent.path).create(recursive: true);
     final db = AnkiDatabase.openFile(dbPath);
-    final decks = await DeckRepository(db).getAll();
-    final deckId = decks.isEmpty ? null : decks.first.id;
-    if (deckId == null) {
-      await db.close();
-      return null;
-    }
     try {
+      final decks = await DeckRepository(db).getAll();
+      if (decks.isEmpty) {
+        await db.close();
+        return null;
+      }
+
+      final allCards = await CardRepository(db).getAll();
+      final byDeck = <int, List<Card>>{};
+      for (final card in allCards) {
+        (byDeck[card.did] ??= []).add(card);
+      }
+
+      final notes = {
+        for (final note in await NoteRepository(db).getAll())
+          if (note.id != null) note.id!: note,
+      };
+      final noteTypes = {
+        for (final type in await NoteTypeRepository(db).getAll())
+          if (type.id != null) type.id!: type,
+      };
+      final globalCrt = await db.meta('crt');
+      final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+      int? selectedDeckId;
+      for (final deck in decks) {
+        final did = deck.id;
+        if (did == null) continue;
+        final deckCards = byDeck[did] ?? const <Card>[];
+        if (deckCards.isEmpty) continue;
+        final crt = (await db.meta('crt_$did')) ?? globalCrt;
+        final todayAnkiDay = crt == null ? 0 : _ankiDay(crt, nowSeconds);
+        final hasDueRenderable = deckCards.any((card) {
+          if (!isCardDue(card, todayAnkiDay, nowSeconds)) return false;
+          final note = notes[card.nid];
+          if (note == null) return false;
+          return noteTypes[note.mid * 1000 + card.ord] != null;
+        });
+        if (hasDueRenderable) {
+          selectedDeckId = did;
+          break;
+        }
+      }
+
+      if (selectedDeckId == null) {
+        for (final deck in decks) {
+          final did = deck.id;
+          if (did == null) continue;
+          final isEmptyDefault =
+              deck.name == 'Default' && (byDeck[did]?.isEmpty ?? true);
+          if (!isEmptyDefault) {
+            selectedDeckId = did;
+            break;
+          }
+        }
+      }
+      selectedDeckId ??= decks.map((d) => d.id).whereType<int>().firstOrNull;
+      if (selectedDeckId == null) {
+        await db.close();
+        return null;
+      }
+
       return await _fromDb(
         db: db,
         mediaDirectory: mediaDirectory,
-        deckId: deckId,
+        deckId: selectedDeckId,
         settingsStore: settingsStore,
         translationService: translationService,
+        preloadedNotes: notes,
+        preloadedNoteTypes: noteTypes,
+        preloadedCards: byDeck[selectedDeckId],
+        preloadedGlobalCrt: globalCrt,
       );
     } catch (e) {
       await db.close();
@@ -261,6 +324,10 @@ class ReviewSession extends ChangeNotifier {
     required int deckId,
     AudioSettingsStore? settingsStore,
     TranslationService? translationService,
+    Map<int, Note>? preloadedNotes,
+    Map<int, NoteType>? preloadedNoteTypes,
+    List<Card>? preloadedCards,
+    int? preloadedGlobalCrt,
   }) async {
     await mediaDirectory.create(recursive: true);
     final deck = await DeckRepository(db).getById(deckId);
@@ -271,21 +338,23 @@ class ReviewSession extends ChangeNotifier {
     if (deck.configId != null) {
       config = await DeckConfigRepository(db).getById(deck.configId!);
     }
-    final cards = await CardRepository(db).getByDeck(deckId);
-    final notes = {
-      for (final note in await NoteRepository(db).getAll())
-        if (note.id != null) note.id!: note,
-    };
-    final noteTypes = {
-      for (final type in await NoteTypeRepository(db).getAll())
-        if (type.id != null) type.id!: type,
-    };
+    final cards = preloadedCards ?? await CardRepository(db).getByDeck(deckId);
+    final notes = preloadedNotes ??
+        {
+          for (final note in await NoteRepository(db).getAll())
+            if (note.id != null) note.id!: note,
+        };
+    final noteTypes = preloadedNoteTypes ??
+        {
+          for (final type in await NoteTypeRepository(db).getAll())
+            if (type.id != null) type.id!: type,
+        };
     // Due filtering (fix round 1): the queue holds due cards
     // only. The anchor is THE DECK'S OWN collection creation
     // (final-review fix): per-deck `crt_<deckId>` meta, falling
     // back to the global `crt` for legacy stores. A store without
     // either behaves as a fresh collection (see [collectionCrt]).
-    final globalCrt = await db.meta('crt');
+    final globalCrt = preloadedGlobalCrt ?? await db.meta('crt');
     final crt = (deck.id != null
             ? await db.meta('crt_${deck.id}')
             : null) ??
@@ -1684,6 +1753,9 @@ class _WebViewHostState extends State<_WebViewHost> {
   String? _draftInput;
   double? _scrollY;
   Timer? _recoveryTimer;
+  bool _translationInjected = false;
+  int? _injectedLoadGeneration;
+  TranslateLanguage? _injectedTargetLanguage;
 
   @override
   void initState() {
@@ -1809,6 +1881,9 @@ class _WebViewHostState extends State<_WebViewHost> {
 
   void _onPageFinished() {
     if (!mounted || _controller == null) return;
+    _translationInjected = false;
+    _injectedLoadGeneration = null;
+    _injectedTargetLanguage = null;
     _installHostRuntime();
     unawaited(_injectTranslation());
   }
@@ -2009,8 +2084,17 @@ class _WebViewHostState extends State<_WebViewHost> {
         await (widget.canInjectTranslation?.call() ?? Future<bool>.value(true));
     if (!mounted || _controller == null || gen != _loadGeneration) return;
     if (!canInject) {
+      _translationInjected = false;
+      _injectedLoadGeneration = null;
+      _injectedTargetLanguage = null;
       widget.invalidateTranslationInjection?.call();
       _runJsSafely(Harmonization.cleanupTranslationScript());
+      return;
+    }
+    final currentTarget = service.settingsStore.settings.targetLanguage;
+    if (_translationInjected &&
+        _injectedLoadGeneration == gen &&
+        _injectedTargetLanguage == currentTarget) {
       return;
     }
     final script = widget.beginTranslationInjection?.call(
@@ -2018,8 +2102,14 @@ class _WebViewHostState extends State<_WebViewHost> {
     );
     if (!mounted || gen != _loadGeneration) return;
     if (script != null) {
+      _translationInjected = true;
+      _injectedLoadGeneration = gen;
+      _injectedTargetLanguage = currentTarget;
       _runJsSafely(script);
     } else {
+      _translationInjected = false;
+      _injectedLoadGeneration = null;
+      _injectedTargetLanguage = null;
       _runJsSafely(Harmonization.cleanupTranslationScript());
     }
   }
@@ -2036,6 +2126,9 @@ class _WebViewHostState extends State<_WebViewHost> {
     // and the uniform media base on Android.
     final controller = _controller;
     if (controller == null) return;
+    _translationInjected = false;
+    _injectedLoadGeneration = null;
+    _injectedTargetLanguage = null;
     final gen = ++_loadGeneration;
     unawaited(
       controller

@@ -2746,6 +2746,259 @@ void main() {
       expect(session.grades, isEmpty);
     });
   });
+
+  group('BUG-01: openFirstDeck skips empty/completed decks', () {
+    test('skips 0-card Default and completed decks, opens first due deck',
+        () async {
+      final base = await Directory.systemTemp.createTemp('memo-open-first-');
+      addTearDown(() async {
+        if (await base.exists()) await base.delete(recursive: true);
+      });
+      final mediaDirectory = Directory('${base.path}/media');
+      final dbPath = '${base.path}/collection.db';
+      final db = AnkiDatabase.openFile(dbPath);
+      final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      await db.setMeta('crt', nowSeconds - 10 * 86400);
+      await DeckRepository(db).insert(Deck(id: 1, name: 'Default'));
+      await DeckRepository(db).insert(Deck(id: 2, name: 'DoneDeck'));
+      await DeckRepository(db).insert(Deck(id: 3, name: 'DueDeck'));
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await NoteRepository(db).insert(testNote());
+      // DoneDeck has a review card due in the future (day 99)
+      await CardRepository(db).insert(
+        const Card(id: 10, nid: 1, did: 2, ord: 0, type: 2, queue: 2, due: 99),
+      );
+      // DueDeck has a due new card
+      await CardRepository(db).insert(
+        const Card(id: 11, nid: 1, did: 3, ord: 0, type: 0, queue: 0, due: 0),
+      );
+      await db.close();
+
+      final session = await ReviewSession.openFirstDeck(
+        dbPath: dbPath,
+        mediaDirectory: mediaDirectory,
+      );
+      expect(session, isNotNull);
+      addTearDown(() async => session!.close());
+      expect(session!.deck.id, 3);
+      expect(session.entries.map((e) => e.card.id), [11]);
+
+      // Direct open on empty Default still opens Default as before
+      final direct = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: mediaDirectory,
+        deckId: 1,
+      );
+      addTearDown(direct.close);
+      expect(direct.deck.id, 1);
+      expect(direct.entries, isEmpty);
+    });
+
+    test('returns completion-ready session when all decks have 0 due cards and null when no decks exist',
+        () async {
+      final base = await Directory.systemTemp.createTemp('memo-all-done-');
+      addTearDown(() async {
+        if (await base.exists()) await base.delete(recursive: true);
+      });
+      final mediaDirectory = Directory('${base.path}/media');
+      final dbPath = '${base.path}/collection.db';
+      final db = AnkiDatabase.openFile(dbPath);
+      await db.close();
+
+      expect(
+        await ReviewSession.openFirstDeck(
+          dbPath: dbPath,
+          mediaDirectory: mediaDirectory,
+        ),
+        isNull,
+      );
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      await db2.setMeta('crt', nowSeconds - 10 * 86400);
+      await DeckRepository(db2).insert(Deck(id: 1, name: 'Default'));
+      await DeckRepository(db2).insert(Deck(id: 2, name: 'DoneDeck'));
+      await NoteTypeRepository(db2).insert(plainNoteType());
+      await NoteRepository(db2).insert(testNote());
+      await CardRepository(db2).insert(
+        const Card(id: 10, nid: 1, did: 2, ord: 0, type: 2, queue: 2, due: 99),
+      );
+      await db2.close();
+
+      final session = await ReviewSession.openFirstDeck(
+        dbPath: dbPath,
+        mediaDirectory: mediaDirectory,
+      );
+      expect(session, isNotNull);
+      addTearDown(() async => session!.close());
+      expect(session!.deck.id, 2);
+      expect(session.isComplete, isTrue);
+    });
+  });
+
+  group('BUG-05: WebView translation keeps active token across model download', () {
+    testWidgets('first click triggering model download translates without cleanup or token reset, retries after failure, and cleans up on delete',
+        (tester) async {
+      final prevPlatform = WebViewPlatform.instance;
+      final fakePlatform = _FakeWebViewPlatform();
+      WebViewPlatform.instance = fakePlatform;
+      addTearDown(() {
+        WebViewPlatform.instance = prevPlatform;
+      });
+
+      final base = Directory.systemTemp.createTempSync('memo-bug05-wv-');
+      addTearDown(() {
+        if (base.existsSync()) base.deleteSync(recursive: true);
+      });
+      final mediaDir = Directory('${base.path}/media')..createSync();
+      final db = AnkiDatabase(InMemoryDatabaseBackend());
+      await DeckRepository(db).insert(Deck(id: 1, name: 'English'));
+      await NoteTypeRepository(db).insert(plainNoteType());
+      await NoteRepository(db).insert(
+        Note(id: 1, guid: 'g1', mid: 1, flds: 'Hello world.\x1f你好世界'),
+      );
+      await CardRepository(db).insert(
+        const Card(id: 1, nid: 1, did: 1, ord: 0, type: 0, queue: 0),
+      );
+
+      final translator = _FakeReviewTranslator()
+        ..downloaded.remove(TranslateLanguage.chinese);
+      final translationService = TranslationService(
+        settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+        translatorBackend: translator,
+        languageIdBackend: _FakeReviewLangId(),
+        cacheStore: InMemoryTranslationCache(),
+        networkStatusProvider: _FakeReviewNetwork(NetworkConnectionType.wifi),
+      );
+      await tester.runAsync(() => translationService.ensureAvailabilityChecked());
+
+      final session = ReviewSession(
+        db: db,
+        deck: Deck(id: 1, name: 'English'),
+        entries: [
+          ReviewEntry(
+            card: const Card(id: 1, nid: 1, did: 1, ord: 0, type: 0, queue: 0),
+            note: Note(id: 1, guid: 'g1', mid: 1, flds: 'Hello world.\x1f你好世界'),
+            noteType: plainNoteType(),
+          ),
+        ],
+        mediaStore: MediaStore(directory: mediaDir),
+        audioService: AudioService(
+          store: MediaStore(directory: mediaDir),
+          player: FakePlayer(),
+        ),
+        translationService: translationService,
+      );
+      addTearDown(() async {
+        await session.close();
+        await translationService.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(home: ReviewPage(session: session)),
+      );
+      await tester.pumpAndSettle();
+
+      final controller = fakePlatform.lastController!;
+      controller.delegate!.triggerPageFinished('about:blank');
+      await tester.pump();
+      await tester.pump();
+
+      final token = session.translationController!.activeToken!;
+      controller.executedJs.clear();
+
+      // Register sentence
+      controller.emitChannelMessage(
+        'MemoBridgeChannel',
+        jsonEncode({
+          'type': 'translateRegister',
+          'token': token,
+          'items': [
+            {'sid': 's0', 'text': 'Hello world.'},
+          ],
+        }),
+      );
+      await tester.pump();
+
+      // 1. Failing download -> returns explicit error, token stays intact
+      translator.failNextDownload = true;
+      controller.emitChannelMessage(
+        'MemoBridgeChannel',
+        jsonEncode({
+          'type': 'translateRequest',
+          'token': token,
+          'sid': 's0',
+          'text': 'Hello world.',
+        }),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(session.translationController!.activeToken, token);
+      expect(
+        controller.executedJs.any((js) => js.contains('cleanup')),
+        isFalse,
+      );
+      expect(
+        controller.executedJs.any((js) => js.contains('"status":"error"')),
+        isTrue,
+      );
+
+      // 2. Retry download succeeds -> notifyListeners fires inside download,
+      // yet _WebViewHost must NOT re-inject or cleanup, so translated result lands!
+      controller.executedJs.clear();
+      translator.failNextDownload = false;
+      controller.emitChannelMessage(
+        'MemoBridgeChannel',
+        jsonEncode({
+          'type': 'translateRequest',
+          'token': token,
+          'sid': 's0',
+          'text': 'Hello world.',
+        }),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(session.translationController!.activeToken, token);
+      expect(
+        controller.executedJs.any((js) => js.contains('cleanup')),
+        isFalse,
+      );
+      expect(
+        controller.executedJs.any(
+          (js) =>
+              js.contains('"status":"translated"') &&
+              js.contains('[zh] Hello world.'),
+        ),
+        isTrue,
+      );
+
+      // 3. Deleting target model still triggers cleanup, and selecting a new
+      // target language re-injects with a new token.
+      controller.executedJs.clear();
+      await tester.runAsync(
+        () => translationService.deleteDownloadedModel(TranslateLanguage.chinese),
+      );
+      await tester.pump();
+      expect(
+        controller.executedJs.any((js) => js.contains('cleanup')),
+        isTrue,
+      );
+
+      controller.executedJs.clear();
+      await tester.runAsync(
+        () => translationService.settingsStore
+            .selectTargetLanguage(TranslateLanguage.japanese),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(session.translationController!.activeToken, isNotNull);
+      expect(session.translationController!.activeToken, isNot(token));
+      expect(
+        controller.executedJs.any((js) => js.contains('window.__mjTranslate')),
+        isTrue,
+      );
+    });
+  });
 }
 
 class _FakeWebViewPlatform extends WebViewPlatform {
@@ -2894,6 +3147,7 @@ class _FakeReviewNetwork implements NetworkStatusProvider {
 
 class _FakeReviewTranslator implements TranslationEngineBackend {
   bool available = true;
+  bool failNextDownload = false;
   final List<(TranslateLanguage, bool)> downloadCalls =
       <(TranslateLanguage, bool)>[];
   final Set<TranslateLanguage> downloaded = {
@@ -2914,6 +3168,7 @@ class _FakeReviewTranslator implements TranslationEngineBackend {
     bool isWifiRequired = true,
   }) async {
     downloadCalls.add((language, isWifiRequired));
+    if (failNextDownload) return false;
     downloaded.add(language);
     return true;
   }

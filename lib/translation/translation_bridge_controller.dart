@@ -168,11 +168,11 @@ class TranslationBridgeController {
       activeClozeOrd: _currentActiveClozeOrd,
       onProgress: (stage) {
         if (_activeToken != requestToken) return;
-        if (stage == 'downloading') {
+        if (stage == 'downloading' || stage == 'translating') {
           _push({
             'token': requestToken,
             'sid': sid,
-            'status': 'downloading',
+            'status': stage,
           });
         }
       },

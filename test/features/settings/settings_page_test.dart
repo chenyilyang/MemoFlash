@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mlkit_translation/google_mlkit_translation.dart';
@@ -97,6 +99,34 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('settings-toggle-muted')));
     await tester.pumpAndSettle();
     expect(store.settings.muted, isFalse);
+  });
+
+  testWidgets('SettingsPage loads persisted audio settings on mount',
+      (tester) async {
+    final dir = Directory('/tmp/memo-settings-persist-test');
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+    dir.createSync(recursive: true);
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    final file = File('${dir.path}/audio_settings.json');
+    file.writeAsStringSync(
+      '{"autoplayWord":false,"autoplayExample":true,"muted":true}',
+    );
+    final store = AudioSettingsStore(storageFileProvider: () async => file);
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(home: SettingsPage(settingsStore: store)),
+      );
+      for (var i = 0; i < 40 && !store.isLoaded; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await tester.pump();
+    });
+    expect(store.settings.autoplayWord, isFalse);
+    expect(store.settings.autoplayExample, isTrue);
+    expect(store.settings.muted, isTrue);
   });
 
   testWidgets('top bar carries elevation (top-bar exception)', (tester) async {

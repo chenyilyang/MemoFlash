@@ -10,6 +10,7 @@ import 'package:memojourney/features/review/review_page.dart';
 import 'package:memojourney/import/apkg_importer.dart';
 import 'package:memojourney/media/media_store.dart';
 import 'package:memojourney/render/card_renderer.dart';
+import 'package:memojourney/scheduling/fsrs6.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite3;
 
 class _RecordingAudioPlayer extends AudioPlayerBackend {
@@ -95,6 +96,94 @@ Future<String> _buildTestApkg(
           ArchiveFile('$index', entry.value.length, entry.value));
       index++;
     }
+  }
+  final manifestBytes = utf8.encode(jsonEncode(manifest));
+  archive.addFile(ArchiveFile('media', manifestBytes.length, manifestBytes));
+  final outPath = '${dir.path}/$filename';
+  await File(outPath).writeAsBytes(ZipEncoder().encode(archive));
+  return outPath;
+}
+
+Future<String> _buildMultiNoteApkg(
+  Directory dir, {
+  required String filename,
+  required int deckId,
+  required String deckName,
+  required int modelId,
+  int crt = 1700000000,
+  required List<({int id, String guid, String tags, String flds, int mod})>
+      notes,
+  required List<({int id, int nid, int ord, int type, int due, int ivl})> cards,
+  List<({int id, int cid, int ease, int ivl, int lastIvl, int type})> revlogs =
+      const [],
+  Map<String, List<int>> mediaFiles = const {},
+}) async {
+  final collectionPath = '${dir.path}/col_$filename.sqlite';
+  final src = sqlite3.sqlite3.open(collectionPath);
+  src.execute(
+      'CREATE TABLE col (models TEXT, decks TEXT, dconf TEXT, crt INTEGER)');
+  src.execute(
+      'CREATE TABLE notes (id INTEGER, guid TEXT, mid INTEGER, mod INTEGER, usn INTEGER, tags TEXT, flds TEXT)');
+  src.execute(
+      'CREATE TABLE cards (id INTEGER, nid INTEGER, did INTEGER, ord INTEGER, mod INTEGER, usn INTEGER, type INTEGER, queue INTEGER, due INTEGER, ivl INTEGER, factor INTEGER, reps INTEGER, lapses INTEGER)');
+  src.execute(
+      'CREATE TABLE revlog (id INTEGER, cid INTEGER, usn INTEGER, ease INTEGER, ivl INTEGER, lastIvl INTEGER, factor INTEGER, time INTEGER, type INTEGER)');
+  final models = jsonEncode({
+    '$modelId': {
+      'id': modelId,
+      'name': 'Model$modelId',
+      'css': '',
+      'flds': [
+        {'name': 'Front'},
+        {'name': 'Back'},
+      ],
+      'tmpls': [
+        {
+          'name': 'Card 1',
+          'qfmt': '{{Front}}',
+          'afmt': '{{FrontSide}}<hr>{{Back}}',
+        },
+      ],
+    },
+  });
+  final decks = jsonEncode({
+    '1': {'id': 1, 'name': 'Default'},
+    '$deckId': {'id': deckId, 'name': deckName},
+  });
+  src.execute(
+    'INSERT INTO col (models, decks, dconf, crt) VALUES (?, ?, ?, ?)',
+    [models, decks, null, crt],
+  );
+  for (final n in notes) {
+    src.execute(
+      'INSERT INTO notes (id, guid, mid, mod, usn, tags, flds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [n.id, n.guid, modelId, n.mod, 0, n.tags, n.flds],
+    );
+  }
+  for (final c in cards) {
+    src.execute(
+      'INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [c.id, c.nid, deckId, c.ord, 0, 0, c.type, c.type, c.due, c.ivl, 2500, 0, 0],
+    );
+  }
+  for (final r in revlogs) {
+    src.execute(
+      'INSERT INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [r.id, r.cid, 0, r.ease, r.ivl, r.lastIvl, 2500, 3000, r.type],
+    );
+  }
+  src.close();
+
+  final collectionBytes = await File(collectionPath).readAsBytes();
+  final archive = Archive()
+    ..addFile(ArchiveFile(
+        'collection.anki2', collectionBytes.length, collectionBytes));
+  final manifest = <String, String>{};
+  var index = 0;
+  for (final entry in mediaFiles.entries) {
+    manifest['$index'] = entry.key;
+    archive.addFile(ArchiveFile('$index', entry.value.length, entry.value));
+    index++;
   }
   final manifestBytes = utf8.encode(jsonEncode(manifest));
   archive.addFile(ArchiveFile('media', manifestBytes.length, manifestBytes));
@@ -276,8 +365,10 @@ void main() {
 
     final second = await ApkgImporter(db: db, mediaDirectory: mediaDir)
         .import('test/fixtures/mini.apkg');
-    expect(second.importedNotes, 2);
-    expect(second.importedCards, 2);
+    expect(second.importedNotes, 0);
+    expect(second.importedCards, 0);
+    expect(second.updatedNotes, 0);
+    expect(second.skipped, 2);
     expect(second.mediaImages, 1);
     expect(second.mediaAudio, 1);
     final filesAfter = await blobsDir
@@ -690,9 +781,13 @@ void main() {
     final first = await importer.import('test/fixtures/mini.apkg');
     expect(first.importedNotes, 2);
     expect(first.importedCards, 2);
+    expect(first.updatedNotes, 0);
+    expect(first.skipped, 0);
     final second = await importer.import('test/fixtures/mini.apkg');
-    expect(second.importedNotes, 2);
-    expect(second.importedCards, 2);
+    expect(second.importedNotes, 0);
+    expect(second.importedCards, 0);
+    expect(second.updatedNotes, 0);
+    expect(second.skipped, 2);
     expect((await CardRepository(db).getAll()).length, 2);
     expect((await NoteRepository(db).getAll()).length, 2);
     final scopes = await db.backend.query('deck_media_scopes');
@@ -701,6 +796,608 @@ void main() {
     final mediaRows = await db.backend.query('media_files');
     expect(mediaRows.every((r) => r['scope_id'] == currentScopeId), isTrue);
     expect(await DeckMediaRepository(db).pruneUnreferencedBlobs(mediaDir), 0);
+  });
+
+  group('re-import schedule preservation', () {
+    test(
+        're-importing identical package preserves learned schedule and FSRS state with zero additions',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-reimp-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final fileDb = AnkiDatabase.openFile(dbPath);
+      final first = await ApkgImporter(db: fileDb, mediaDirectory: fileMedia)
+          .import('test/fixtures/mini.apkg');
+      expect(first.importedNotes, 2);
+      expect(first.importedCards, 2);
+      await fileDb.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 1700000000001,
+      );
+      await session.grade(Rating.good);
+      await session.grade(Rating.again);
+      await session.close();
+
+      final beforeDb = AnkiDatabase.openFile(dbPath);
+      final cardsBefore = await CardRepository(beforeDb).getAll();
+      cardsBefore.sort((a, b) => a.id!.compareTo(b.id!));
+      final revlogsBefore = await RevlogRepository(beforeDb).getAll();
+      await beforeDb.close();
+
+      final graduatedBefore = cardsBefore.firstWhere((c) => c.type == 2);
+      expect(graduatedBefore.ivl, greaterThanOrEqualTo(1));
+      expect(graduatedBefore.stability, isNotNull);
+      expect(graduatedBefore.difficulty, isNotNull);
+      final againBefore = cardsBefore.firstWhere((c) => c.id != graduatedBefore.id);
+      expect(againBefore.type, 0);
+      expect(againBefore.stability, isNotNull);
+      expect(againBefore.difficulty, isNotNull);
+
+      // Also persist explicit reps/lapses/factor on the graduated card to verify
+      // none of them are overwritten by re-import.
+      final prepDb = AnkiDatabase.openFile(dbPath);
+      await CardRepository(prepDb).update(
+        graduatedBefore.copyWith(reps: 5, lapses: 2, factor: 2650),
+      );
+      final cardsSnapshot = await CardRepository(prepDb).getAll();
+      cardsSnapshot.sort((a, b) => a.id!.compareTo(b.id!));
+      await prepDb.close();
+
+      final reimportDb = AnkiDatabase.openFile(dbPath);
+      final second =
+          await ApkgImporter(db: reimportDb, mediaDirectory: fileMedia)
+              .import('test/fixtures/mini.apkg');
+      expect(second.importedNotes, 0);
+      expect(second.importedCards, 0);
+      expect(second.updatedNotes, 0);
+      expect(second.skipped, 2);
+
+      final cardsAfter = await CardRepository(reimportDb).getAll();
+      cardsAfter.sort((a, b) => a.id!.compareTo(b.id!));
+      final revlogsAfter = await RevlogRepository(reimportDb).getAll();
+      await reimportDb.close();
+
+      expect(cardsAfter, hasLength(cardsSnapshot.length));
+      for (var i = 0; i < cardsSnapshot.length; i++) {
+        final b = cardsSnapshot[i];
+        final a = cardsAfter[i];
+        expect(a.id, b.id);
+        expect(a.nid, b.nid);
+        expect(a.type, b.type);
+        expect(a.queue, b.queue);
+        expect(a.due, b.due);
+        expect(a.ivl, b.ivl);
+        expect(a.factor, b.factor);
+        expect(a.reps, b.reps);
+        expect(a.lapses, b.lapses);
+        expect(a.stability, b.stability);
+        expect(a.difficulty, b.difficulty);
+      }
+      expect(revlogsAfter.length, revlogsBefore.length);
+    });
+
+    test(
+        're-importing modified fields and tags updates note content without resetting card schedule',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-upd-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final pkg1 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'v1.apkg',
+        deckId: 500,
+        deckName: 'UpdDeck',
+        modelId: 500,
+        notes: [
+          (
+            id: 5001,
+            guid: 'guid-1',
+            tags: 'old-tag',
+            flds: 'front1\x1fback1',
+            mod: 100,
+          ),
+          (
+            id: 5002,
+            guid: 'guid-2',
+            tags: 'keep-tag',
+            flds: 'front2\x1fback2',
+            mod: 100,
+          ),
+        ],
+        cards: [
+          (id: 6001, nid: 5001, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 6002, nid: 5002, ord: 0, type: 0, due: 1, ivl: 0),
+        ],
+      );
+
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(pkg1);
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 500,
+      );
+      await session.grade(Rating.good);
+      await session.close();
+
+      final dbCheck = AnkiDatabase.openFile(dbPath);
+      final gradedBefore = await CardRepository(dbCheck).getById(6001);
+      await dbCheck.close();
+      expect(gradedBefore!.type, 2);
+
+      // Rebuild with modified flds/tags for guid-1 and even different source ids
+      final pkg2 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'v2.apkg',
+        deckId: 500,
+        deckName: 'UpdDeck',
+        modelId: 500,
+        notes: [
+          (
+            id: 95001,
+            guid: 'guid-1',
+            tags: 'new-tag',
+            flds: 'front1-edited\x1fback1-edited',
+            mod: 200,
+          ),
+          (
+            id: 95002,
+            guid: 'guid-2',
+            tags: 'keep-tag',
+            flds: 'front2\x1fback2',
+            mod: 100,
+          ),
+        ],
+        cards: [
+          (id: 96001, nid: 95001, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 96002, nid: 95002, ord: 0, type: 0, due: 1, ivl: 0),
+        ],
+      );
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final report =
+          await ApkgImporter(db: db2, mediaDirectory: fileMedia).import(pkg2);
+      expect(report.importedNotes, 0);
+      expect(report.importedCards, 0);
+      expect(report.updatedNotes, 1);
+      expect(report.skipped, 1);
+
+      final note1 = await NoteRepository(db2).getById(5001);
+      final note2 = await NoteRepository(db2).getById(5002);
+      final gradedAfter = await CardRepository(db2).getById(6001);
+      final allCards = await CardRepository(db2).getAll();
+      await db2.close();
+
+      expect(allCards, hasLength(2));
+      expect(note1!.flds, 'front1-edited\x1fback1-edited');
+      expect(note1.tags, 'new-tag');
+      expect(note1.mod, 200);
+      expect(note2!.flds, 'front2\x1fback2');
+      expect(note2.tags, 'keep-tag');
+      expect(gradedAfter!.type, gradedBefore.type);
+      expect(gradedAfter.queue, gradedBefore.queue);
+      expect(gradedAfter.due, gradedBefore.due);
+      expect(gradedAfter.ivl, gradedBefore.ivl);
+      expect(gradedAfter.reps, gradedBefore.reps);
+      expect(gradedAfter.stability, gradedBefore.stability);
+      expect(gradedAfter.difficulty, gradedBefore.difficulty);
+    });
+
+    test('re-importing with newly added notes adds only the new notes and cards',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-add-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final pkg1 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'base.apkg',
+        deckId: 501,
+        deckName: 'AddDeck',
+        modelId: 501,
+        notes: [
+          (id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10),
+          (id: 2, guid: 'g-2', tags: '', flds: 'b\x1f2', mod: 10),
+        ],
+        cards: [
+          (id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 12, nid: 2, ord: 0, type: 0, due: 1, ivl: 0),
+        ],
+      );
+      final pkg2 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'plus_one.apkg',
+        deckId: 501,
+        deckName: 'AddDeck',
+        modelId: 501,
+        notes: [
+          (id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10),
+          (id: 2, guid: 'g-2', tags: '', flds: 'b\x1f2', mod: 10),
+          (id: 3, guid: 'g-3', tags: 'added', flds: 'c\x1f3', mod: 20),
+        ],
+        cards: [
+          (id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 12, nid: 2, ord: 0, type: 0, due: 1, ivl: 0),
+          (id: 13, nid: 3, ord: 0, type: 0, due: 2, ivl: 0),
+        ],
+      );
+
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(pkg1);
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 501,
+      );
+      await session.grade(Rating.good);
+      await session.close();
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final report =
+          await ApkgImporter(db: db2, mediaDirectory: fileMedia).import(pkg2);
+      expect(report.importedNotes, 1);
+      expect(report.importedCards, 1);
+      expect(report.updatedNotes, 0);
+      expect(report.skipped, 2);
+
+      final notes = await NoteRepository(db2).getAll();
+      final cards = await CardRepository(db2).getAll();
+      final card1 = await CardRepository(db2).getById(11);
+      final card3 = await CardRepository(db2).getById(13);
+      await db2.close();
+
+      expect(notes, hasLength(3));
+      expect(cards, hasLength(3));
+      expect(card1!.type, 2);
+      expect(card1.ivl, greaterThanOrEqualTo(1));
+      expect(card1.stability, isNotNull);
+      expect(card3!.type, 0);
+      expect(card3.stability, isNull);
+      expect(card3.reps, 0);
+    });
+
+    test('re-importing package with removed notes keeps local notes and cards',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-keep-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final pkgFull = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'full.apkg',
+        deckId: 502,
+        deckName: 'KeepDeck',
+        modelId: 502,
+        notes: [
+          (id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10),
+          (id: 2, guid: 'g-2', tags: '', flds: 'b\x1f2', mod: 10),
+        ],
+        cards: [
+          (id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 12, nid: 2, ord: 0, type: 0, due: 1, ivl: 0),
+        ],
+      );
+      final pkgShrunk = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'shrunk.apkg',
+        deckId: 502,
+        deckName: 'KeepDeck',
+        modelId: 502,
+        notes: [
+          (id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10),
+        ],
+        cards: [
+          (id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0),
+        ],
+      );
+
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(pkgFull);
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 502,
+      );
+      await session.grade(Rating.good);
+      await session.grade(Rating.good);
+      await session.close();
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final report = await ApkgImporter(db: db2, mediaDirectory: fileMedia)
+          .import(pkgShrunk);
+      expect(report.importedNotes, 0);
+      expect(report.importedCards, 0);
+      expect(report.updatedNotes, 0);
+      expect(report.skipped, 1);
+      final note2 = await NoteRepository(db2).getById(2);
+      final card2 = await CardRepository(db2).getById(12);
+      await db2.close();
+
+      expect(note2, isNotNull);
+      expect(card2, isNotNull);
+      expect(card2!.type, 2);
+      expect(card2.ivl, greaterThanOrEqualTo(1));
+      expect(card2.stability, isNotNull);
+    });
+
+    test('re-importing with a different col.crt keeps local crt_<deckId>',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-crt-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final pkg1 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'crt1.apkg',
+        deckId: 503,
+        deckName: 'CrtDeck',
+        modelId: 503,
+        crt: 1700000000,
+        notes: [(id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10)],
+        cards: [(id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0)],
+      );
+      final pkg2 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'crt2.apkg',
+        deckId: 503,
+        deckName: 'CrtDeck',
+        modelId: 503,
+        crt: 1705000000,
+        notes: [(id: 1, guid: 'g-1', tags: '', flds: 'a\x1f1', mod: 10)],
+        cards: [(id: 11, nid: 1, ord: 0, type: 0, due: 0, ivl: 0)],
+      );
+
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(pkg1);
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 503,
+      );
+      await session.grade(Rating.good);
+      await session.close();
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final cardBefore = await CardRepository(db2).getById(11);
+      await ApkgImporter(db: db2, mediaDirectory: fileMedia).import(pkg2);
+      final deckCrt = await db2.meta('crt_503');
+      final cardAfter = await CardRepository(db2).getById(11);
+      await db2.close();
+
+      expect(deckCrt, 1700000000);
+      expect(cardAfter!.due, cardBefore!.due);
+      expect(cardAfter.ivl, cardBefore.ivl);
+    });
+
+    test(
+        'failed re-import rolls back note updates, card progress, and media',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-rb-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia)
+          .import('test/fixtures/mini.apkg');
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 1700000000001,
+      );
+      await session.grade(Rating.good);
+      await session.close();
+
+      final brokenUpdatePkg = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'broken_update.apkg',
+        deckId: 1700000000001,
+        deckName: 'Mini',
+        modelId: 1700000000000,
+        notes: [
+          (
+            id: 1001,
+            guid: 'guid-aaa',
+            tags: 'corrupted-tag',
+            flds: 'mutated\x1fshould-rollback',
+            mod: 9999999999,
+          ),
+          (
+            id: 1002,
+            guid: 'guid-bbb',
+            tags: '',
+            flds: 'world\x1f世界',
+            mod: 1700000000,
+          ),
+        ],
+        cards: [
+          (id: 2001, nid: 1001, ord: 0, type: 0, due: 0, ivl: 0),
+          (id: 2002, nid: 1002, ord: -1, type: 0, due: 0, ivl: 0),
+        ],
+        mediaFiles: {
+          'new_uncommitted.mp3': [9, 8, 7, 6],
+        },
+      );
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final noteBefore = await NoteRepository(db2).getById(1001);
+      final cardBefore = await CardRepository(db2).getById(2001);
+      await expectLater(
+        ApkgImporter(db: db2, mediaDirectory: fileMedia)
+            .import(brokenUpdatePkg),
+        throwsA(isA<ImportException>()),
+      );
+      final noteAfter = await NoteRepository(db2).getById(1001);
+      final cardAfter = await CardRepository(db2).getById(2001);
+      await db2.close();
+
+      expect(noteAfter!.flds, noteBefore!.flds);
+      expect(noteAfter.tags, noteBefore.tags);
+      expect(cardAfter!.type, cardBefore!.type);
+      expect(cardAfter.ivl, cardBefore.ivl);
+      expect(cardAfter.reps, cardBefore.reps);
+      final blobCount = await Directory('${fileMedia.path}/_blobs')
+          .list(recursive: true, followLinks: false)
+          .where((e) => e is File)
+          .length;
+      expect(blobCount, 2);
+    });
+
+    test(
+        're-import remains compatible with cross-deck media isolation and updates deck media',
+        () async {
+      final tmp = await Directory.systemTemp.createTemp('memojourney-xmedia-');
+      addTearDown(() async {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      });
+      final deckA1 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'a1.apkg',
+        deckId: 100,
+        deckName: 'DeckA',
+        modelId: 100,
+        notes: [
+          (
+            id: 100,
+            guid: 'guid-a',
+            tags: '',
+            flds: '[sound:fragment.mp3]\x1fv1',
+            mod: 10,
+          ),
+        ],
+        cards: [(id: 100, nid: 100, ord: 0, type: 0, due: 0, ivl: 0)],
+        mediaFiles: {
+          'fragment.mp3': [1, 2, 3],
+        },
+      );
+      final deckB = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'b.apkg',
+        deckId: 200,
+        deckName: 'DeckB',
+        modelId: 200,
+        notes: [
+          (
+            id: 200,
+            guid: 'guid-b',
+            tags: '',
+            flds: '[sound:fragment.mp3]\x1fB',
+            mod: 10,
+          ),
+        ],
+        cards: [(id: 200, nid: 200, ord: 0, type: 0, due: 0, ivl: 0)],
+        mediaFiles: {
+          'fragment.mp3': [4, 5, 6, 7],
+        },
+      );
+      final deckA2 = await _buildMultiNoteApkg(
+        tmp,
+        filename: 'a2.apkg',
+        deckId: 100,
+        deckName: 'DeckA',
+        modelId: 100,
+        notes: [
+          (
+            id: 100,
+            guid: 'guid-a',
+            tags: 'v2',
+            flds: '[sound:fragment.mp3]\x1fv2',
+            mod: 20,
+          ),
+        ],
+        cards: [(id: 100, nid: 100, ord: 0, type: 0, due: 0, ivl: 0)],
+        mediaFiles: {
+          'fragment.mp3': [9, 9, 9],
+        },
+      );
+
+      final dbPath = '${tmp.path}/collection.db';
+      final fileMedia = Directory('${tmp.path}/media');
+      final db1 = AnkiDatabase.openFile(dbPath);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(deckA1);
+      await ApkgImporter(db: db1, mediaDirectory: fileMedia).import(deckB);
+      await db1.close();
+
+      final session = await ReviewSession.open(
+        dbPath: dbPath,
+        mediaDirectory: fileMedia,
+        deckId: 100,
+      );
+      await session.grade(Rating.good);
+      await session.close();
+
+      final db2 = AnkiDatabase.openFile(dbPath);
+      final report =
+          await ApkgImporter(db: db2, mediaDirectory: fileMedia).import(deckA2);
+      expect(report.updatedNotes, 1);
+      expect(report.importedCards, 0);
+      final cardA = await CardRepository(db2).getById(100);
+      final noteA = await NoteRepository(db2).getById(100);
+      final mapA = await DeckMediaRepository(db2).mediaMapForDeck(100);
+      final mapB = await DeckMediaRepository(db2).mediaMapForDeck(200);
+      await db2.close();
+
+      expect(cardA!.type, 2);
+      expect(cardA.ivl, greaterThanOrEqualTo(1));
+      expect(cardA.stability, isNotNull);
+      expect(noteA!.flds, '[sound:fragment.mp3]\x1fv2');
+      expect(
+        await MediaStore(directory: fileMedia, mediaMap: mapA)
+            .resolveFile('fragment.mp3')!
+            .readAsBytes(),
+        [9, 9, 9],
+      );
+      expect(
+        await MediaStore(directory: fileMedia, mediaMap: mapB)
+            .resolveFile('fragment.mp3')!
+            .readAsBytes(),
+        [4, 5, 6, 7],
+      );
+    });
+
+    test('deleting a deck and re-importing its package succeeds cleanly',
+        () async {
+      final importer = ApkgImporter(db: db, mediaDirectory: mediaDir);
+      final first = await importer.import('test/fixtures/mini.apkg');
+      expect(first.importedNotes, 2);
+      expect(first.importedCards, 2);
+
+      await DeckRepository(db).delete(1700000000001, mediaDirectory: mediaDir);
+      expect(await CardRepository(db).count(), 0);
+      expect((await RevlogRepository(db).getAll()).length, 1);
+
+      final reimported = await importer.import('test/fixtures/mini.apkg');
+      expect(reimported.importedNotes, 2);
+      expect(reimported.importedCards, 2);
+      expect(await CardRepository(db).count(), 2);
+      expect((await RevlogRepository(db).getAll()).length, 1);
+    });
   });
 
   test('import into a file-backed store survives close/reopen', () async {

@@ -418,11 +418,17 @@ class TranslationService extends ChangeNotifier {
             }
 
             onProgress?.call('downloading');
+            var downloadedAnyModel = false;
             if (!sourceReady) {
-              final ok = await _translatorBackend.downloadModel(
-                language,
-                isWifiRequired: false,
-              );
+              var ok = false;
+              try {
+                ok = await _translatorBackend.downloadModel(
+                  language,
+                  isWifiRequired: false,
+                );
+              } catch (_) {
+                ok = false;
+              }
               if (!ok) {
                 return const TranslationFailed(
                   message: '源语言模型下载失败，请检查网络连接后重试',
@@ -430,13 +436,22 @@ class TranslationService extends ChangeNotifier {
               }
               _addDownloadedModel(language);
               await settingsStore.clearLanguageDeleted(language);
+              downloadedAnyModel = true;
             }
             if (!targetReady) {
-              final ok = await _translatorBackend.downloadModel(
-                target,
-                isWifiRequired: false,
-              );
+              var ok = false;
+              try {
+                ok = await _translatorBackend.downloadModel(
+                  target,
+                  isWifiRequired: false,
+                );
+              } catch (_) {
+                ok = false;
+              }
               if (!ok) {
+                if (downloadedAnyModel) {
+                  notifyListeners();
+                }
                 return const TranslationFailed(
                   message: '目标语言模型下载失败，请检查网络连接后重试',
                 );

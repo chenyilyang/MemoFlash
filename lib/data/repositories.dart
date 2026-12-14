@@ -39,11 +39,117 @@ class DeckRepository {
     return db.backend.update('decks', deck.toMap(), 'id', deck.id);
   }
 
-  Future<int> delete(int id) => db.transaction(() async {
-        final deleted = await db.backend.delete('decks', 'id', id);
-        await DeckMediaRepository(db).unbindDeck(id);
-        return deleted;
-      });
+  /// Deletes [id] (and optionally its `::` subdecks) along with owned cards,
+  /// orphaned notes, per-deck metadata, and media scope bindings inside a
+  /// single transaction, recording sync tombstones in `graves` (0=note,
+  /// 1=card, 2=deck). Historical `revlog` entries are intentionally preserved
+  /// (Anki standard) so cumulative study stats and streaks remain accurate.
+  /// When [mediaDirectory] is provided, unreferenced blobs under `_blobs/` are
+  /// pruned strictly AFTER the database transaction commits.
+  Future<int> delete(
+    int id, {
+    bool includeSubdecks = true,
+    Directory? mediaDirectory,
+  }) =>
+      deleteDecks(
+        [id],
+        includeSubdecks: includeSubdecks,
+        mediaDirectory: mediaDirectory,
+      );
+
+  /// Deletes all decks in [ids] (and optionally their `::` subdecks) atomically.
+  /// See [delete] for cascade, tombstone, revlog, and blob-pruning semantics.
+  Future<int> deleteDecks(
+    Iterable<int> ids, {
+    bool includeSubdecks = true,
+    Directory? mediaDirectory,
+  }) async {
+    final requested = ids.toSet();
+    if (requested.isEmpty) return 0;
+
+    final deletedDeckCount = await db.transaction(() async {
+      final allDecks = await db.decks();
+      final byId = <int, Deck>{
+        for (final d in allDecks)
+          if (d.id != null) d.id!: d,
+      };
+      final targetIds = <int>{};
+      for (final id in requested) {
+        final deck = byId[id];
+        if (deck == null) continue;
+        targetIds.add(id);
+        if (includeSubdecks && deck.name.isNotEmpty) {
+          final prefix = '${deck.name}::';
+          for (final other in allDecks) {
+            if (other.id != null && other.name.startsWith(prefix)) {
+              targetIds.add(other.id!);
+            }
+          }
+        }
+      }
+      if (targetIds.isEmpty) return 0;
+
+      final existingGraves = await db.graves();
+      final seenGraves = <String>{
+        for (final g in existingGraves) '${g.oid}:${g.type}',
+      };
+      Future<void> recordGrave(int oid, int type) async {
+        final key = '$oid:$type';
+        if (seenGraves.add(key)) {
+          await db.insertGrave(Grave(oid: oid, type: type));
+        }
+      }
+
+      final deletedCardIds = <int>[];
+      final candidateNoteIds = <int>{};
+      final cardRepo = CardRepository(db);
+      for (final deckId in targetIds) {
+        final cards = await cardRepo.getByDeck(deckId);
+        for (final card in cards) {
+          if (card.id != null) deletedCardIds.add(card.id!);
+          candidateNoteIds.add(card.nid);
+        }
+      }
+
+      for (final deckId in targetIds) {
+        await db.backend.delete('cards', 'did', deckId);
+      }
+      for (final cardId in deletedCardIds) {
+        await recordGrave(cardId, 1);
+      }
+
+      if (candidateNoteIds.isNotEmpty) {
+        final remainingCards = await db.backend.query('cards');
+        final referencedNids = <int>{
+          for (final row in remainingCards)
+            if (row['nid'] is int) row['nid']! as int,
+        };
+        for (final nid in candidateNoteIds) {
+          if (!referencedNids.contains(nid)) {
+            final removed = await db.backend.delete('notes', 'id', nid);
+            if (removed > 0) {
+              await recordGrave(nid, 0);
+            }
+          }
+        }
+      }
+
+      final mediaRepo = DeckMediaRepository(db);
+      var deleted = 0;
+      for (final deckId in targetIds) {
+        await mediaRepo.unbindDeck(deckId);
+        await db.backend.delete('meta', 'key', 'crt_$deckId');
+        deleted += await db.backend.delete('decks', 'id', deckId);
+        await recordGrave(deckId, 2);
+      }
+      return deleted;
+    });
+
+    if (deletedDeckCount > 0 && mediaDirectory != null) {
+      await DeckMediaRepository(db).pruneUnreferencedBlobs(mediaDirectory);
+    }
+    return deletedDeckCount;
+  }
 }
 
 class DeckConfigRepository {

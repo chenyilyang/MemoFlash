@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -29,8 +30,19 @@ class MemoJourneyApp extends StatefulWidget {
 
 class _MemoJourneyAppState extends State<MemoJourneyApp> {
   /// The one live audio-settings store, shared by the 复习 tab's
-  /// sessions and the 我的 tab's settings page.
-  final AudioSettingsStore audioSettings = AudioSettingsStore();
+  /// sessions and the 我的 tab's settings page, persisted to disk.
+  late final AudioSettingsStore audioSettings = AudioSettingsStore(
+    storageFileProvider: () async {
+      final dir = await getApplicationDocumentsDirectory();
+      return File('${dir.path}/memojourney/audio_settings.json');
+    },
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(audioSettings.load());
+  }
 
   /// Shared on-device translation settings store.
   late final TranslationSettingsStore translationSettings =
@@ -90,6 +102,9 @@ class _MemoJourneyAppState extends State<MemoJourneyApp> {
             // shared version reloads this loader and the review
             // tab through their existing refreshSignal listeners.
             onReviewClosed: () {
+              storeVersion.value++;
+            },
+            onDeckDeleted: () {
               storeVersion.value++;
             },
           ),

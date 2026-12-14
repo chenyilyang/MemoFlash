@@ -121,6 +121,16 @@ class DeckNode {
   double get aggregateProgress => aggregateTotal == 0
       ? 0.0
       : (aggregateTotal - aggregateDue) / aggregateTotal;
+
+  /// All concrete deck summaries in this subtree (self + descendants).
+  List<DeckProgress> get subtreeSummaries => [
+        ?summary,
+        for (final child in children) ...child.subtreeSummaries,
+      ];
+
+  /// Count of concrete descendant decks beneath this node.
+  int get descendantDeckCount =>
+      children.fold(0, (sum, child) => sum + child.subtreeSummaries.length);
 }
 
 /// Groups [summaries] into a forest by `::` segments, preserving
@@ -170,6 +180,7 @@ class DeckHome extends StatelessWidget {
     required this.decks,
     this.onOpenDeck,
     this.onCreateDeck,
+    this.onDeleteDeck,
     this.queueReviewed,
     this.queueTotal,
     this.reviewedToday = 0,
@@ -179,6 +190,7 @@ class DeckHome extends StatelessWidget {
   final List<DeckProgress> decks;
   final ValueChanged<Deck>? onOpenDeck;
   final VoidCallback? onCreateDeck;
+  final ValueChanged<DeckNode>? onDeleteDeck;
 
   /// Today's queue, when known explicitly (tests / future loader
   /// data). Null derives the track from [reviewedToday] and due counts.
@@ -269,8 +281,13 @@ class DeckHome extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 14),
-        for (final node in tree) _DeckNodeTile(node: node, depth: 0,
-            onOpenDeck: onOpenDeck),
+        for (final node in tree)
+          _DeckNodeTile(
+            node: node,
+            depth: 0,
+            onOpenDeck: onOpenDeck,
+            onDeleteDeck: onDeleteDeck,
+          ),
       ],
     );
   }
@@ -514,11 +531,13 @@ class _DeckNodeTile extends StatefulWidget {
     required this.node,
     required this.depth,
     required this.onOpenDeck,
+    this.onDeleteDeck,
   });
 
   final DeckNode node;
   final int depth;
   final ValueChanged<Deck>? onOpenDeck;
+  final ValueChanged<DeckNode>? onDeleteDeck;
 
   @override
   State<_DeckNodeTile> createState() => _DeckNodeTileState();
@@ -530,11 +549,271 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
   // itself; now it expands the unit list instead.
   var _expanded = false;
 
+  Future<void> _showDeckActions(BuildContext context, DeckNode node) async {
+    if (widget.onDeleteDeck == null) return;
+    final subtitle = node.descendantDeckCount > 0
+        ? '包含 ${node.descendantDeckCount} 个子牌组 · 共 ${node.aggregateTotal} 张卡片'
+        : '共 ${node.aggregateTotal} 张卡片';
+    final shouldConfirm = await showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: AppTheme.card,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(AppTheme.cardRadius),
+        ),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                node.name,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.ink900,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                subtitle,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: AppTheme.ink500,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Pressable(
+                onTap: () => Navigator.of(sheetContext).pop(true),
+                builder: (context, pressed) => Container(
+                  key: const ValueKey('deck-action-delete'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surface,
+                    borderRadius: BorderRadius.circular(AppTheme.panelRadius),
+                    border: Border.all(color: AppTheme.hairline),
+                    boxShadow:
+                        pressed ? AppTheme.pressedShadow : AppTheme.raisedSm,
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(
+                        Icons.delete_outline,
+                        size: 20,
+                        color: AppTheme.ink900,
+                      ),
+                      SizedBox(width: 10),
+                      Text(
+                        '删除牌组',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.ink900,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: TextButton(
+                  onPressed: () => Navigator.of(sheetContext).pop(false),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppTheme.ink500,
+                  ),
+                  child: const Text('取消'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (shouldConfirm == true && context.mounted) {
+      await _confirmDeleteDeck(context, node);
+    }
+  }
+
+  Future<void> _confirmDeleteDeck(BuildContext context, DeckNode node) async {
+    final hasSubdecks = node.descendantDeckCount > 0;
+    final message = hasSubdecks
+        ? '确定删除「${node.name}」吗？该操作将连同其下的 ${node.descendantDeckCount} 个子牌组，以及共 ${node.aggregateTotal} 张卡片一并删除，且不可恢复。'
+        : '确定删除「${node.name}」吗？将删除该牌组下的 ${node.aggregateTotal} 张卡片，且不可恢复。';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: AppTheme.card,
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            border: Border.all(color: AppTheme.hairline),
+            boxShadow: AppTheme.raisedLg,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '删除牌组',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.ink900,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                message,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.55,
+                  color: AppTheme.ink700,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.surface,
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(color: AppTheme.borderSubtle),
+                ),
+                child: const Text(
+                  '历史复习记录将保留用于学习统计；仅被本牌组使用的媒体文件将自动清理。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.45,
+                    color: AppTheme.ink500,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Pressable(
+                    onTap: () => Navigator.of(dialogContext).pop(false),
+                    builder: (context, pressed) => Transform.scale(
+                      scale: pressed ? 0.97 : 1.0,
+                      child: Container(
+                        key: const ValueKey('delete-deck-cancel'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 9,
+                        ),
+                        decoration: ShapeDecoration(
+                          color: AppTheme.surface,
+                          shape: const StadiumBorder(
+                            side: BorderSide(color: AppTheme.hairline),
+                          ),
+                          shadows: pressed
+                              ? AppTheme.pressedShadow
+                              : AppTheme.pillShadow,
+                        ),
+                        child: const Text(
+                          '取消',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.ink700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Pressable(
+                    onTap: () => Navigator.of(dialogContext).pop(true),
+                    builder: (context, pressed) => Transform.scale(
+                      scale: pressed ? 0.97 : 1.0,
+                      child: Container(
+                        key: const ValueKey('delete-deck-confirm'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 9,
+                        ),
+                        decoration: ShapeDecoration(
+                          gradient: AppTheme.primaryButtonGradient,
+                          shape: const StadiumBorder(
+                            side: BorderSide(
+                              color: AppTheme.primaryButtonBorder,
+                            ),
+                          ),
+                          shadows: pressed
+                              ? AppTheme.primaryPressedShadow
+                              : AppTheme.primaryButtonShadow,
+                        ),
+                        child: const Text(
+                          '确认删除',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.primaryButtonText,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (confirmed == true) {
+      widget.onDeleteDeck?.call(node);
+    }
+  }
+
+  Widget _moreButton(BuildContext context, DeckNode node, Key buttonKey) {
+    return GestureDetector(
+      key: buttonKey,
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _showDeckActions(context, node),
+      child: Semantics(
+        button: true,
+        label: '更多操作',
+        child: const Padding(
+          padding: EdgeInsets.only(left: 8, top: 2, bottom: 2),
+          child: Icon(
+            Icons.more_horiz,
+            size: 18,
+            color: AppTheme.ink500,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final node = widget.node;
     final summary = node.summary;
     final hasChildren = node.children.isNotEmpty;
+    final canDelete = widget.onDeleteDeck != null;
+    final moreKey = summary?.deck.id != null
+        ? ValueKey('deck-more-${summary!.deck.id}')
+        : ValueKey('deck-more-group-${node.name}');
     return Padding(
       padding: EdgeInsets.only(left: widget.depth * 16.0, bottom: 8),
       child: Column(
@@ -542,22 +821,31 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
         children: [
           if (summary != null)
             if (hasChildren)
-              _parentCard(node, summary)
+              _parentCard(context, node, summary, moreKey)
             else
               Pressable(
                 onTap: () => widget.onOpenDeck?.call(summary.deck),
+                onLongPress:
+                    canDelete ? () => _showDeckActions(context, node) : null,
                 builder: (context, pressed) => _deckCard(
                   pressed: pressed,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        node.name,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                          color: AppTheme.ink900,
-                        ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              node.name,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                                color: AppTheme.ink900,
+                              ),
+                            ),
+                          ),
+                          if (canDelete) _moreButton(context, node, moreKey),
+                        ],
                       ),
                       const SizedBox(height: 4),
                       Text(
@@ -575,6 +863,8 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
               onTap: hasChildren
                   ? () => setState(() => _expanded = !_expanded)
                   : null,
+              onLongPress:
+                  canDelete ? () => _showDeckActions(context, node) : null,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Column(
@@ -593,13 +883,16 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                             ),
                           ),
                         if (hasChildren) const SizedBox(width: 4),
-                        Text(
-                          node.name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: AppTheme.ink900,
+                        Expanded(
+                          child: Text(
+                            node.name,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: AppTheme.ink900,
+                            ),
                           ),
                         ),
+                        if (canDelete) _moreButton(context, node, moreKey),
                       ],
                     ),
                     if (hasChildren) ...[
@@ -625,6 +918,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                       node: child,
                       depth: widget.depth + 1,
                       onOpenDeck: widget.onOpenDeck,
+                      onDeleteDeck: widget.onDeleteDeck,
                     ),
               ],
             ),
@@ -666,13 +960,21 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
   /// progress) toggles the unit list; the review entry is a
   /// separate tap target outside the toggle detector, and only
   /// appears when the parent has cards of its own.
-  Widget _parentCard(DeckNode node, DeckProgress summary) {
+  Widget _parentCard(
+    BuildContext context,
+    DeckNode node,
+    DeckProgress summary,
+    Key moreKey,
+  ) {
+    final canDelete = widget.onDeleteDeck != null;
     return _deckCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           GestureDetector(
             onTap: () => setState(() => _expanded = !_expanded),
+            onLongPress:
+                canDelete ? () => _showDeckActions(context, node) : null,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -699,6 +1001,7 @@ class _DeckNodeTileState extends State<_DeckNodeTile> {
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
+                    if (canDelete) _moreButton(context, node, moreKey),
                   ],
                 ),
                 const SizedBox(height: 4),
@@ -749,6 +1052,7 @@ class DeckHomeLoader extends StatefulWidget {
     this.settingsStore,
     this.refreshSignal,
     this.onReviewClosed,
+    this.onDeckDeleted,
     this.translationSettingsStore,
     this.translationService,
   });
@@ -767,6 +1071,10 @@ class DeckHomeLoader extends StatefulWidget {
   /// signal listener already reloads this loader, and a direct
   /// call would load twice.
   final VoidCallback? onReviewClosed;
+
+  /// Called once after a deck subtree is deleted from the home list so
+  /// sibling tabs (review/stats) and this loader refresh from the store.
+  final VoidCallback? onDeckDeleted;
 
   @override
   State<DeckHomeLoader> createState() => _DeckHomeLoaderState();
@@ -851,6 +1159,37 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
     return day < 0 ? 0 : day;
   }
 
+  Future<void> _deleteDeckNode(_DeckHomeData data, DeckNode node) async {
+    final deckIds = node.subtreeSummaries
+        .map((s) => s.deck.id)
+        .whereType<int>()
+        .toList();
+    if (deckIds.isEmpty) return;
+    try {
+      final db = AnkiDatabase.openFile(data.dbPath);
+      try {
+        await DeckRepository(db).deleteDecks(
+          deckIds,
+          includeSubdecks: true,
+          mediaDirectory: data.mediaDirectory,
+        );
+      } finally {
+        await db.close();
+      }
+      if (!mounted) return;
+      if (widget.onDeckDeleted != null) {
+        widget.onDeckDeleted!.call();
+      } else {
+        _refresh();
+      }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('删除失败，请重试')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<_DeckHomeData>(
@@ -873,6 +1212,7 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
         return DeckHome(
           decks: data.summaries,
           reviewedToday: data.reviewedToday,
+          onDeleteDeck: (node) => _deleteDeckNode(data, node),
           onOpenDeck: (deck) async {
             if (deck.id == null) return;
             await Navigator.of(context).push(

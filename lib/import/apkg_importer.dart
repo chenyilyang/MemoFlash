@@ -26,11 +26,14 @@ class ImportException implements Exception {
 /// Result of one import.
 ///
 /// Field meanings (ruling R2 adds the last four to the brief's shape):
-/// - [importedNotes]/[importedCards]: rows written.
+/// - [importedNotes]/[importedCards]: newly added notes and cards.
+/// - [updatedNotes]: existing notes whose fields or tags changed and
+///   were updated from the package.
 /// - [missingMedia]: manifest entries whose file is absent from the
 ///   package. Missing media never aborts the import.
-/// - [skipped]: cards dropped because their note is neither in the
-///   package nor already in the store.
+/// - [skipped]: unchanged existing notes (identical fields and tags)
+///   plus cards dropped because their note is neither in the package
+///   nor already in the store.
 /// - [mediaAudio]/[mediaImages]: imported media files by kind.
 /// - [subdeckCount]: imported decks whose name contains `::`.
 /// - [failed]: items that failed but did not abort the import. A
@@ -40,6 +43,7 @@ class ImportReport {
   const ImportReport({
     required this.importedNotes,
     required this.importedCards,
+    this.updatedNotes = 0,
     required this.missingMedia,
     required this.skipped,
     required this.mediaAudio,
@@ -50,6 +54,7 @@ class ImportReport {
 
   final int importedNotes;
   final int importedCards;
+  final int updatedNotes;
   final int missingMedia;
   final int skipped;
   final int mediaAudio;
@@ -92,9 +97,13 @@ class ImportReport {
 /// - `cards.data` (where desktop Anki keeps FSRS memory state) is not
 ///   imported: the design decision derives FSRS state from revlog in
 ///   Task 5, so `data` is out of scope here.
-/// - Re-importing the same package overwrites same-id rows
-///   (delete + insert inside the transaction), so re-import is an
-///   upsert on every backend, not backend-dependent behavior.
+/// - Re-importing a package follows Anki merge semantics inside the
+///   transaction: existing notes (matched by `guid`) update only
+///   `flds`, `tags`, and `mod` when content/tags change; existing
+///   cards keep their local scheduling and FSRS memory state
+///   untouched; only genuinely new notes/cards (and their revlogs)
+///   are inserted, and local notes/cards absent from the package are
+///   preserved.
 /// - Media is staged, never written directly: extracted files land
 ///   in a temporary staging directory next to [mediaDirectory] using
 ///   content-addressed blob paths (`_blobs/<sha256[:2]>/<sha256>[.ext]`),
@@ -438,13 +447,20 @@ class ApkgImporter {
     await db.setMeta('crt', source.collectionCrt);
 
     var importedNotes = 0;
+    var updatedNotes = 0;
     var importedCards = 0;
     var skipped = 0;
 
+    final existingDeckCrts = <int, int>{};
     for (final deck in source.decks) {
       if (deck.id != null) {
+        final existingCrt = await db.meta('crt_${deck.id}');
+        if (existingCrt != null) {
+          existingDeckCrts[deck.id!] = existingCrt;
+        } else {
+          await db.setMeta('crt_${deck.id}', source.collectionCrt);
+        }
         await db.backend.delete('decks', 'id', deck.id);
-        await db.setMeta('crt_${deck.id}', source.collectionCrt);
       }
       await deckRepo.insert(deck);
     }
@@ -462,23 +478,102 @@ class ApkgImporter {
       await noteTypeRepo.insert(noteType);
     }
 
-    final packageNoteIds = <int>{};
+    final existingNotes = await noteRepo.getAll();
+    final existingNotesByGuid = <String, Note>{};
+    final existingNotesById = <int, Note>{};
+    var maxNoteId = 0;
+    for (final existing in existingNotes) {
+      if (existing.guid.isNotEmpty) {
+        existingNotesByGuid[existing.guid] = existing;
+      }
+      final id = existing.id;
+      if (id != null) {
+        existingNotesById[id] = existing;
+        if (id > maxNoteId) maxNoteId = id;
+      }
+    }
+    for (final note in source.notes) {
+      final id = note.id;
+      if (id != null && id > maxNoteId) maxNoteId = id;
+    }
+    var nextNoteId = maxNoteId + 1;
+
+    final existingCards = await cardRepo.getAll();
+    final existingCardsById = <int, Card>{};
+    final existingCardsByNoteAndOrd = <(int, int), Card>{};
+    var maxCardId = 0;
+    for (final existing in existingCards) {
+      final id = existing.id;
+      if (id != null) {
+        existingCardsById[id] = existing;
+        if (id > maxCardId) maxCardId = id;
+      }
+      existingCardsByNoteAndOrd[(existing.nid, existing.ord)] = existing;
+    }
+    for (final card in source.cards) {
+      final id = card.id;
+      if (id != null && id > maxCardId) maxCardId = id;
+    }
+    var nextCardId = maxCardId + 1;
+
+    final existingRevlogIds = source.revlogs.isEmpty
+        ? <int>{}
+        : (await revlogRepo.getAll())
+            .map((r) => r.id)
+            .whereType<int>()
+            .toSet();
+
+    final sourceToLocalNoteId = <int, int>{};
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     for (final note in source.notes) {
       if (note.guid.isEmpty) {
         throw ImportException('Note ${note.id} has an empty guid.');
       }
-      if (note.id != null) {
-        await db.backend.delete('notes', 'id', note.id);
+      final existing = existingNotesByGuid[note.guid];
+      if (existing != null) {
+        final localId = existing.id;
+        if (note.id != null && localId != null) {
+          sourceToLocalNoteId[note.id!] = localId;
+        }
+        if (existing.flds != note.flds || existing.tags != note.tags) {
+          final updatedMod = note.mod > existing.mod ? note.mod : nowSeconds;
+          final updated = existing.copyWith(
+            flds: note.flds,
+            tags: note.tags,
+            mod: updatedMod,
+          );
+          await noteRepo.update(updated);
+          existingNotesByGuid[updated.guid] = updated;
+          if (localId != null) {
+            existingNotesById[localId] = updated;
+          }
+          updatedNotes++;
+        } else {
+          skipped++;
+        }
+      } else {
+        final targetId =
+            note.id != null && existingNotesById.containsKey(note.id!)
+                ? nextNoteId++
+                : note.id;
+        final noteToInsert =
+            targetId == note.id ? note : note.copyWith(id: targetId);
+        final insertedId = await noteRepo.insert(noteToInsert);
+        final stored = noteToInsert.copyWith(id: insertedId);
+        existingNotesByGuid[stored.guid] = stored;
+        existingNotesById[insertedId] = stored;
+        if (note.id != null) {
+          sourceToLocalNoteId[note.id!] = insertedId;
+        }
+        importedNotes++;
       }
-      await noteRepo.insert(note);
-      if (note.id != null) packageNoteIds.add(note.id!);
-      importedNotes++;
     }
 
-    final importedCardDeckIds = <int>{};
+    final touchedCardDeckIds = <int>{};
+    final sourceToInsertedNewCardId = <int, int>{};
     for (final card in source.cards) {
-      final noteKnown = packageNoteIds.contains(card.nid) ||
-          await noteRepo.getById(card.nid) != null;
+      final targetNid = sourceToLocalNoteId[card.nid] ?? card.nid;
+      final noteKnown = existingNotesById.containsKey(targetNid);
       if (!noteKnown) {
         skipped++;
         continue;
@@ -487,11 +582,45 @@ class ApkgImporter {
         throw ImportException(
             'Card ${card.id} has a negative template index.');
       }
-      if (card.id != null) {
-        await db.backend.delete('cards', 'id', card.id);
+      touchedCardDeckIds.add(card.did);
+
+      final existingByKey = existingCardsByNoteAndOrd[(targetNid, card.ord)];
+      final existingById =
+          card.id != null ? existingCardsById[card.id!] : null;
+      final existingCard = existingByKey ??
+          (existingById != null && existingById.nid == targetNid
+              ? existingById
+              : null);
+      if (existingCard != null) {
+        // Preserve local scheduling and FSRS state on re-import.
+        continue;
       }
-      await cardRepo.insert(card);
-      importedCardDeckIds.add(card.did);
+
+      final targetCardId =
+          card.id != null && existingCardsById.containsKey(card.id!)
+              ? nextCardId++
+              : card.id;
+      var adjustedDue = card.due;
+      final existingCrt = existingDeckCrts[card.did];
+      if (card.type == 2 &&
+          existingCrt != null &&
+          existingCrt != source.collectionCrt) {
+        final dayDelta =
+            ((source.collectionCrt - existingCrt) / 86400).round();
+        adjustedDue = (card.due + dayDelta).clamp(0, 1 << 30);
+      }
+      final cardToInsert = card.copyWith(
+        id: targetCardId,
+        nid: targetNid,
+        due: adjustedDue,
+      );
+      final insertedCardId = await cardRepo.insert(cardToInsert);
+      final storedCard = cardToInsert.copyWith(id: insertedCardId);
+      existingCardsById[insertedCardId] = storedCard;
+      existingCardsByNoteAndOrd[(targetNid, card.ord)] = storedCard;
+      if (card.id != null) {
+        sourceToInsertedNewCardId[card.id!] = insertedCardId;
+      }
       importedCards++;
     }
 
@@ -501,12 +630,12 @@ class ApkgImporter {
       if (id == null) continue;
       if (id == 1 &&
           deck.name == 'Default' &&
-          !importedCardDeckIds.contains(1)) {
+          !touchedCardDeckIds.contains(1)) {
         continue;
       }
       scopeDeckIds.add(id);
     }
-    scopeDeckIds.addAll(importedCardDeckIds);
+    scopeDeckIds.addAll(touchedCardDeckIds);
     if (scopeDeckIds.isNotEmpty) {
       await DeckMediaRepository(db).bindImportMedia(
         deckIds: scopeDeckIds,
@@ -515,10 +644,15 @@ class ApkgImporter {
     }
 
     for (final entry in source.revlogs) {
-      if (entry.id != null) {
-        await db.backend.delete('revlog', 'id', entry.id);
+      final insertedCid = sourceToInsertedNewCardId[entry.cid];
+      if (insertedCid == null) continue;
+      if (entry.id != null && existingRevlogIds.contains(entry.id!)) {
+        continue;
       }
-      await revlogRepo.insert(entry);
+      final toInsert =
+          insertedCid == entry.cid ? entry : entry.copyWith(cid: insertedCid);
+      final insertedId = await revlogRepo.insert(toInsert);
+      existingRevlogIds.add(insertedId);
     }
 
     final existingGraves = await db.graves();
@@ -536,6 +670,7 @@ class ApkgImporter {
     return ImportReport(
       importedNotes: importedNotes,
       importedCards: importedCards,
+      updatedNotes: updatedNotes,
       missingMedia: media.missingMedia,
       skipped: skipped,
       mediaAudio: media.mediaAudio,

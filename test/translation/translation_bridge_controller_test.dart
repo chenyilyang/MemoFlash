@@ -319,6 +319,61 @@ void main() {
     expect(cellTranslator.translateCalls, 1);
   });
 
+  test('pushes downloading and translating progress before final translation and allows retry after download failure',
+      () async {
+    final dlTranslator = _FailingThenSuccessTranslator()
+      ..downloaded.remove(TranslateLanguage.chinese);
+    final dlService = TranslationService(
+      settingsStore: TranslationSettingsStore(deviceLocaleTag: 'zh-CN'),
+      translatorBackend: dlTranslator,
+      languageIdBackend: langId,
+      cacheStore: InMemoryTranslationCache(),
+      networkStatusProvider: _FakeNetworkStatus(NetworkConnectionType.wifi),
+    );
+    await dlService.ensureAvailabilityChecked();
+    final dlController = TranslationBridgeController(
+      translationService: dlService,
+      onPushScript: pushedScripts.add,
+    );
+
+    dlController.beginCardSide(
+      cardKey: 'card-dl',
+      context: const CardLanguageContext(deckName: 'English'),
+      revealed: true,
+    );
+    final token = dlController.activeToken!;
+    await dlController.handleRegister({
+      'token': token,
+      'items': [
+        {'sid': 's0', 'text': 'Hello.'},
+      ],
+    });
+
+    // First attempt: download throws -> explicit error pushed, token stays valid
+    await dlController.handleRequest({
+      'token': token,
+      'sid': 's0',
+      'text': 'Hello.',
+    });
+    expect(pushedScripts.any((s) => s.contains('"status":"downloading"')), isTrue);
+    expect(pushedScripts.last, contains('"status":"error"'));
+    expect(pushedScripts.last, contains('下载失败'));
+    expect(dlController.activeToken, token);
+
+    // Retry with same token succeeds and pushes downloading -> translating -> translated
+    pushedScripts.clear();
+    dlTranslator.failNextDownload = false;
+    await dlController.handleRequest({
+      'token': token,
+      'sid': 's0',
+      'text': 'Hello.',
+    });
+    expect(pushedScripts.any((s) => s.contains('"status":"downloading"')), isTrue);
+    expect(pushedScripts.any((s) => s.contains('"status":"translating"')), isTrue);
+    expect(pushedScripts.last, contains('"status":"translated"'));
+    expect(pushedScripts.last, contains('[zh] Hello.'));
+  });
+
   test('beginCardSide returns null when target or metadata source model is deleted', () async {
     await service.deleteDownloadedModel(TranslateLanguage.spanish);
     expect(
@@ -372,4 +427,19 @@ class _UnavailableLangId implements LanguageIdBackend {
 
   @override
   Future<void> dispose() async {}
+}
+
+class _FailingThenSuccessTranslator extends _FakeTranslator {
+  bool failNextDownload = true;
+
+  @override
+  Future<bool> downloadModel(
+    TranslateLanguage language, {
+    bool isWifiRequired = true,
+  }) async {
+    if (failNextDownload) {
+      throw Exception('network error');
+    }
+    return super.downloadModel(language, isWifiRequired: isWifiRequired);
+  }
 }

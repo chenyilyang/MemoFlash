@@ -50,6 +50,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(widget.settingsStore.load());
     final service = widget.translationService;
     if (service != null) {
       if (!service.availabilityChecked) {

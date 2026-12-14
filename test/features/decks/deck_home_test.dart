@@ -1025,10 +1025,165 @@ void main() {
         of: find.text('已完成'),
         matching: find.byType(Container),
       ).first;
-      expect(
-        find.descendant(of: doneTile, matching: find.text('2')),
-        findsOneWidget,
+      expect(find.descendant(of: doneTile, matching: find.text('2')), findsOneWidget);
+    });
+  });
+
+  group('BUG-02: DeckHome delete UI entry & confirmation dialog', () {
+    DeckProgress summary(int id, String name, int total, int due) {
+      return DeckProgress(
+        deck: Deck(id: id, name: name),
+        total: total,
+        due: due,
       );
+    }
+
+    testWidgets('more button opens action sheet & confirmation dialog without triggering onOpenDeck',
+        (tester) async {
+      Deck? opened;
+      DeckNode? deletedNode;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DeckHome(
+              decks: [summary(42, 'Mini', 12, 5)],
+              onOpenDeck: (d) => opened = d,
+              onDeleteDeck: (node) => deletedNode = node,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('deck-more-42')));
+      await tester.pumpAndSettle();
+      expect(opened, isNull);
+      expect(find.byKey(const ValueKey('deck-action-delete')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('deck-action-delete')));
+      await tester.pumpAndSettle();
+      expect(find.text('删除牌组'), findsOneWidget);
+      expect(find.textContaining('12 张卡片'), findsOneWidget);
+
+      // Cancel keeps deck intact
+      await tester.tap(find.byKey(const ValueKey('delete-deck-cancel')));
+      await tester.pumpAndSettle();
+      expect(deletedNode, isNull);
+
+      // Long press also opens menu and confirm triggers callback
+      await tester.longPress(find.text('Mini'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('deck-action-delete')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('delete-deck-confirm')));
+      await tester.pumpAndSettle();
+      expect(deletedNode?.summary?.deck.id, 42);
+      expect(opened, isNull);
+    });
+
+    testWidgets('parent deck confirmation discloses subdeck and total card counts',
+        (tester) async {
+      DeckNode? deletedNode;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DeckHome(
+              decks: [
+                summary(1, 'Book 1', 5, 2),
+                summary(2, 'Book 1::Unit 1', 10, 3),
+                summary(3, 'Book 1::Unit 2', 15, 4),
+              ],
+              onDeleteDeck: (node) => deletedNode = node,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('deck-more-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('deck-action-delete')));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('2 个子牌组'), findsOneWidget);
+      expect(find.textContaining('30 张卡片'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('delete-deck-confirm')));
+      await tester.pumpAndSettle();
+      expect(deletedNode?.name, 'Book 1');
+      expect(deletedNode?.descendantDeckCount, 2);
+    });
+
+    testWidgets('DeckHomeLoader deletes deck from store and notifies onDeckDeleted',
+        (tester) async {
+      final docsDir = Directory('/tmp/memo-t12-delete-e2e');
+      if (docsDir.existsSync()) docsDir.deleteSync(recursive: true);
+      docsDir.createSync(recursive: true);
+      addTearDown(() {
+        if (docsDir.existsSync()) docsDir.deleteSync(recursive: true);
+      });
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+        if (call.method == 'getApplicationDocumentsDirectory') {
+          return docsDir.path;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+
+      final signal = ValueNotifier<int>(0);
+      await tester.runAsync(() async {
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 10, name: 'KeepDeck'));
+        await DeckRepository(db).insert(Deck(id: 20, name: 'DoomDeck'));
+        await NoteRepository(db).insert(Note(id: 1, guid: 'g1', mid: 1, flds: 'a'));
+        await NoteRepository(db).insert(Note(id: 2, guid: 'g2', mid: 1, flds: 'b'));
+        await CardRepository(db).insert(const Card(id: 1, nid: 1, did: 10, ord: 0));
+        await CardRepository(db).insert(const Card(id: 2, nid: 2, did: 20, ord: 0));
+        await db.close();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DeckHomeLoader(
+                refreshSignal: signal,
+                onDeckDeleted: () => signal.value++,
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 80; i++) {
+          await tester.pump();
+          if (find.text('DoomDeck').evaluate().isNotEmpty) break;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      });
+
+      expect(find.text('DoomDeck'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('deck-more-20')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('deck-action-delete')));
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const ValueKey('delete-deck-confirm')));
+        for (var i = 0; i < 80; i++) {
+          await tester.pump();
+          if (find.text('KeepDeck').evaluate().isNotEmpty &&
+              find.text('DoomDeck').evaluate().isEmpty) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      });
+
+      expect(find.text('DoomDeck'), findsNothing);
+      expect(find.text('KeepDeck'), findsOneWidget);
+      expect(signal.value, 1);
     });
   });
 }

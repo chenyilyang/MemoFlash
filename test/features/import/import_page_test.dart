@@ -99,15 +99,40 @@ void main() {
       await _waitForImportEnd(tester);
     });
     expect(find.textContaining('导入完成'), findsOneWidget);
-    expect(find.text('笔记 2 条'), findsOneWidget);
-    expect(find.text('卡片 2 张'), findsOneWidget);
+    expect(find.text('新增笔记 2 条'), findsOneWidget);
+    expect(find.text('新增卡片 2 张'), findsOneWidget);
+    expect(find.text('更新笔记 0 条'), findsOneWidget);
+    expect(find.text('跳过 0 条'), findsOneWidget);
     expect(find.text('音频 1 个'), findsOneWidget);
     expect(find.text('图片 1 张'), findsOneWidget);
     expect(find.text('子牌组 0 个'), findsOneWidget);
     expect(find.text('缺失媒体 0 个'), findsOneWidget);
-    expect(find.text('跳过 0 张'), findsOneWidget);
     // The import really landed in the injected store.
     expect(await DeckRepository(db).getAll(), isNotEmpty);
+  });
+
+  testWidgets('re-importing same fixture shows zero added and skipped count',
+      (tester) async {
+    final db = AnkiDatabase(InMemoryDatabaseBackend());
+    addTearDown(() => db.close());
+    await tester.pumpWidget(
+      _page(pickFile: _pickMini, db: db, mediaDir: mediaDir),
+    );
+    await tester.runAsync(() async {
+      await tester.tap(find.text('选择 .apkg 文件'));
+      await _waitForImportEnd(tester);
+    });
+    await tester.tap(find.text('再导入一个'));
+    await tester.pumpAndSettle();
+
+    await tester.runAsync(() async {
+      await tester.tap(find.text('选择 .apkg 文件'));
+      await _waitForImportEnd(tester);
+    });
+    expect(find.text('新增笔记 0 条'), findsOneWidget);
+    expect(find.text('新增卡片 0 张'), findsOneWidget);
+    expect(find.text('更新笔记 0 条'), findsOneWidget);
+    expect(find.text('跳过 2 条'), findsOneWidget);
   });
 
   testWidgets('import failure shows reason and leaves no partial state',
@@ -470,7 +495,7 @@ void main() {
     );
 
     testWidgets(
-      'report metric cells wrap all seven metrics in raisedSm hairline card containers',
+      'report metric cells wrap all eight metrics in raisedSm hairline card containers',
       (tester) async {
         final db = AnkiDatabase(InMemoryDatabaseBackend());
         addTearDown(() => db.close());
@@ -483,13 +508,14 @@ void main() {
         });
 
         const metrics = <String>[
-          '笔记 2 条',
-          '卡片 2 张',
+          '新增笔记 2 条',
+          '新增卡片 2 张',
+          '更新笔记 0 条',
+          '跳过 0 条',
           '音频 1 个',
           '图片 1 张',
           '子牌组 0 个',
           '缺失媒体 0 个',
-          '跳过 0 张',
         ];
         for (final label in metrics) {
           final textFinder = find.text(label);

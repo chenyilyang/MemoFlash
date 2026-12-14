@@ -302,6 +302,7 @@ class Harmonization {
       ev.stopPropagation();
       var entry=entries[sid];
       if(!entry)return;
+      if(entry.btn.getAttribute('data-state')==='loading')return;
       if(entry.box.getAttribute('data-mj-has-result')==='1'){
         var nowHidden=!entry.box.hidden;
         entry.box.hidden=nowHidden;
@@ -382,6 +383,13 @@ class Harmonization {
       if(st==='downloading'){
         box.removeAttribute('data-mj-has-result');
         box.textContent='\u6b63\u5728\u4e0b\u8f7d\u79bb\u7ebf\u6a21\u578b\u2026';
+        box.hidden=false;
+        btn.setAttribute('data-state','loading');
+        btn.textContent='\u2026';
+      }else if(st==='translating'){
+        if(box.getAttribute('data-mj-has-result')!=='1'){
+          box.textContent='\u6b63\u5728\u7ffb\u8bd1\u2026';
+        }
         box.hidden=false;
         btn.setAttribute('data-state','loading');
         btn.textContent='\u2026';

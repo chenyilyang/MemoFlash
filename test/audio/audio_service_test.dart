@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -182,5 +183,82 @@ void main() {
     expect(store.settings.muted, isTrue);
     expect(notified, 1);
     expect(store.settings.shouldAutoplay(Track.word), isFalse);
+  });
+
+  group('AudioSettingsStore persistence (BUG-04)', () {
+    test('defaults when storage file does not exist or contains corrupt JSON',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('memo-audio-persist-');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final file = File('${dir.path}/audio_settings.json');
+
+      final missingStore = AudioSettingsStore(storageFileProvider: () async => file);
+      await missingStore.load();
+      expect(missingStore.isLoaded, isTrue);
+      expect(missingStore.settings, const AudioSettings());
+
+      await file.writeAsString('{not valid json');
+      final corruptStore = AudioSettingsStore(storageFileProvider: () async => file);
+      await corruptStore.load();
+      expect(corruptStore.settings, const AudioSettings());
+
+      await file.writeAsString('{"autoplayWord":"bad","muted":123}');
+      final invalidTypesStore =
+          AudioSettingsStore(storageFileProvider: () async => file);
+      await invalidTypesStore.load();
+      expect(invalidTypesStore.settings, const AudioSettings());
+    });
+
+    test('persists rapid updates serially and restores on new instance',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('memo-audio-serial-');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final file = File('${dir.path}/nested/audio_settings.json');
+
+      final store1 = AudioSettingsStore(storageFileProvider: () async => file);
+      store1.update(const AudioSettings(autoplayWord: false));
+      store1.update(const AudioSettings(autoplayWord: false, autoplayExample: true));
+      store1.update(
+        const AudioSettings(autoplayWord: false, autoplayExample: true, muted: true),
+      );
+      await store1.flush();
+
+      final store2 = AudioSettingsStore(storageFileProvider: () async => file);
+      await store2.load();
+      expect(store2.settings.autoplayWord, isFalse);
+      expect(store2.settings.autoplayExample, isTrue);
+      expect(store2.settings.muted, isTrue);
+    });
+
+    test('in-flight load does not overwrite a newer user update', () async {
+      final dir = await Directory.systemTemp.createTemp('memo-audio-race-');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final file = File('${dir.path}/audio_settings.json');
+      await file.writeAsString(
+        '{"autoplayWord":true,"autoplayExample":false,"muted":false}',
+      );
+
+      final gate = Completer<void>();
+      final store = AudioSettingsStore(
+        storageFileProvider: () async {
+          await gate.future;
+          return file;
+        },
+      );
+      final loading = store.load();
+      store.update(const AudioSettings(autoplayWord: false, muted: true));
+      gate.complete();
+      await loading;
+      await store.flush();
+
+      expect(store.settings.autoplayWord, isFalse);
+      expect(store.settings.muted, isTrue);
+    });
   });
 }

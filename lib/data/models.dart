@@ -400,8 +400,8 @@ class Revlog {
       );
 }
 
-/// A tombstone for a deleted note or card, used by sync to propagate
-/// deletions. `type`: 0 note, 1 card (Anki graves convention).
+/// A tombstone for a deleted note, card, or deck, used by sync to propagate
+/// deletions. `type`: 0 note, 1 card, 2 deck (Anki graves convention).
 class Grave {
   Grave({required this.oid, this.type = 0, this.usn = 0});
 
