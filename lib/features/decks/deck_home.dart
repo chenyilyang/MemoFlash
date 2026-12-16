@@ -97,25 +97,36 @@ class DeckProgress {
 /// home header/tiles/queue still sum [DeckHome.decks] directly
 /// and must never sum these node aggregates again.
 class DeckNode {
-  DeckNode({required this.name, this.summary, List<DeckNode>? children})
-      : children = children ?? [];
+  DeckNode({
+    required this.name,
+    this.summary,
+    List<DeckProgress>? duplicateSummaries,
+    List<DeckNode>? children,
+  })  : duplicateSummaries = duplicateSummaries ?? [],
+        children = children ?? [];
 
   final String name;
 
   /// Null for a synthetic intermediate node until a deck of its own
   /// is attached (see [buildDeckTree]).
   DeckProgress? summary;
+
+  /// Legacy duplicate deck rows sharing the same path, kept so totals
+  /// and cascade delete still cover pre-existing duplicate data safely.
+  final List<DeckProgress> duplicateSummaries;
   final List<DeckNode> children;
 
   /// Own due + all descendants' due, recursively.
   int get aggregateDue =>
       (summary?.due ?? 0) +
-      children.fold(0, (sum, child) => sum + child.aggregateDue);
+      duplicateSummaries.fold<int>(0, (sum, s) => sum + s.due) +
+      children.fold<int>(0, (sum, child) => sum + child.aggregateDue);
 
   /// Own total + all descendants' total, recursively.
   int get aggregateTotal =>
       (summary?.total ?? 0) +
-      children.fold(0, (sum, child) => sum + child.aggregateTotal);
+      duplicateSummaries.fold<int>(0, (sum, s) => sum + s.total) +
+      children.fold<int>(0, (sum, child) => sum + child.aggregateTotal);
 
   /// Progress on the aggregated counts: 0 for an empty subtree.
   double get aggregateProgress => aggregateTotal == 0
@@ -125,6 +136,7 @@ class DeckNode {
   /// All concrete deck summaries in this subtree (self + descendants).
   List<DeckProgress> get subtreeSummaries => [
         ?summary,
+        ...duplicateSummaries,
         for (final child in children) ...child.subtreeSummaries,
       ];
 
@@ -155,10 +167,13 @@ List<DeckNode> buildDeckTree(List<DeckProgress> summaries) {
       }
       level = node.children;
     }
-    // The leaf node takes the summary; an intermediate node keeps
-    // its own summary if it already has one (a parent deck listed
-    // before its children wins over a synthetic placeholder).
-    node.summary ??= summary;
+    // The leaf node takes the primary summary; legacy duplicate rows at
+    // the same path are retained so counts and deletion stay accurate.
+    if (node.summary == null) {
+      node.summary = summary;
+    } else {
+      node.duplicateSummaries.add(summary);
+    }
   }
   return roots;
 }
@@ -211,7 +226,52 @@ class DeckHome extends StatelessWidget {
         .where((d) => !(d.deck.name == 'Default' && d.total == 0))
         .toList();
     if (visible.isEmpty) {
-      return const Center(child: Text('暂无牌组，请先导入'));
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(AppTheme.cardPadding + 6),
+            decoration: BoxDecoration(
+              color: AppTheme.card,
+              borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+              border: Border.all(color: AppTheme.hairline),
+              boxShadow: AppTheme.raisedLg,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.layers_outlined,
+                  size: 36,
+                  color: AppTheme.ink400,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '暂无牌组，请先导入',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.ink900,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  '你也可以直接新建一个空白牌组',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: AppTheme.ink500,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                _CreateDeckButton(onTap: onCreateDeck),
+              ],
+            ),
+          ),
+        ),
+      );
     }
     final tree = buildDeckTree(visible);
     var totalReviewDue = 0;
@@ -251,35 +311,7 @@ class DeckHome extends StatelessWidget {
         const SizedBox(height: 14),
         _QueueTrack(reviewed: reviewed, total: queueSize),
         const SizedBox(height: 14),
-        Pressable(
-          onTap: onCreateDeck,
-          builder: (context, pressed) => Transform.scale(
-            scale: pressed ? 0.98 : 1.0,
-            child: Container(
-              width: double.infinity,
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
-              decoration: BoxDecoration(
-                color: pressed ? AppTheme.borderSubtle : Colors.transparent,
-                border: Border.all(
-                  color: AppTheme.outlineButtonBorder,
-                  width: 1.25,
-                ),
-                borderRadius:
-                    BorderRadius.circular(AppTheme.controlRadius),
-              ),
-              child: const Text(
-                '新建牌组',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: AppTheme.ink900,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ),
-        ),
+        _CreateDeckButton(onTap: onCreateDeck),
         const SizedBox(height: 14),
         for (final node in tree)
           _DeckNodeTile(
@@ -289,6 +321,168 @@ class DeckHome extends StatelessWidget {
             onDeleteDeck: onDeleteDeck,
           ),
       ],
+    );
+  }
+}
+
+/// Draft E secondary outline pill button shared by empty and populated home views.
+class _CreateDeckButton extends StatelessWidget {
+  const _CreateDeckButton({this.onTap});
+
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Pressable(
+      onTap: onTap,
+      builder: (context, pressed) => Transform.scale(
+        scale: pressed ? 0.98 : 1.0,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+          decoration: BoxDecoration(
+            color: pressed ? AppTheme.borderSubtle : Colors.transparent,
+            border: Border.all(
+              color: AppTheme.outlineButtonBorder,
+              width: 1.25,
+            ),
+            borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+          ),
+          child: const Text(
+            '新建牌组',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: AppTheme.ink900,
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Dialog for creating a deck with empty-name and duplicate-name feedback.
+class _CreateDeckDialog extends StatefulWidget {
+  const _CreateDeckDialog({required this.onCreate});
+
+  final Future<String?> Function(String trimmedName) onCreate;
+
+  @override
+  State<_CreateDeckDialog> createState() => _CreateDeckDialogState();
+}
+
+class _CreateDeckDialogState extends State<_CreateDeckDialog> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorText;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onTextChanged);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onTextChanged);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  bool _isValidName(String text) {
+    final trimmed = text.trim();
+    return trimmed.isNotEmpty &&
+        trimmed.split('::').any((s) => s.trim().isNotEmpty);
+  }
+
+  void _onTextChanged() {
+    if (!mounted) return;
+    if (_errorText != null) {
+      setState(() {
+        _errorText = null;
+      });
+    } else {
+      setState(() {});
+    }
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final trimmed = _controller.text.trim();
+    if (!_isValidName(trimmed)) {
+      setState(() {
+        _errorText = '请输入牌组名称';
+      });
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+    final error = await widget.onCreate(trimmed);
+    if (!mounted) return;
+    if (error != null) {
+      setState(() {
+        _submitting = false;
+        _errorText = error;
+      });
+      return;
+    }
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final rawInsets = mq.viewInsets;
+    // Guard against transient negative viewInsets during keyboard transitions
+    // (observed on iOS 27 simulator triggering AnimatedPadding's assertion).
+    final clampedInsets = EdgeInsets.fromLTRB(
+      rawInsets.left < 0 ? 0 : rawInsets.left,
+      rawInsets.top < 0 ? 0 : rawInsets.top,
+      rawInsets.right < 0 ? 0 : rawInsets.right,
+      rawInsets.bottom < 0 ? 0 : rawInsets.bottom,
+    );
+    final canSubmit = !_submitting && _isValidName(_controller.text);
+    return MediaQuery(
+      data: mq.copyWith(viewInsets: clampedInsets),
+      child: AlertDialog(
+        backgroundColor: AppTheme.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+          side: const BorderSide(color: AppTheme.hairline),
+        ),
+        title: const Text(
+          '新建牌组',
+          style: TextStyle(
+            color: AppTheme.ink900,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        content: TextField(
+          controller: _controller,
+          autofocus: true,
+          decoration: InputDecoration(
+            hintText: '牌组名称',
+            errorText: _errorText,
+            errorMaxLines: 2,
+          ),
+          onSubmitted: (_) => _submit(),
+        ),
+        actions: [
+          TextButton(
+            onPressed:
+                _submitting ? null : () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: canSubmit ? _submit : null,
+            child: const Text('创建'),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1230,47 +1424,30 @@ class _DeckHomeLoaderState extends State<DeckHomeLoader> {
             widget.onReviewClosed?.call();
           },
           onCreateDeck: () async {
-            // Name dialog → insert → reload. Nothing more: no
-            // note-type choice (create fills existing types only,
+            // Name dialog → validate & insert → reload. Nothing more:
+            // no note-type choice (create fills existing types only,
             // ruling R5) and no template editing.
-            final name = await showDialog<String>(
+            final created = await showDialog<bool>(
               context: context,
-              builder: (dialogContext) {
-                final controller = TextEditingController();
-                return AlertDialog(
-                  title: const Text('新建牌组'),
-                  content: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      hintText: '牌组名称',
-                    ),
-                    onSubmitted: (_) => Navigator.of(dialogContext)
-                        .pop(controller.text.trim()),
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () =>
-                          Navigator.of(dialogContext).pop(),
-                      child: const Text('取消'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.of(dialogContext)
-                          .pop(controller.text.trim()),
-                      child: const Text('创建'),
-                    ),
-                  ],
-                );
-              },
+              builder: (_) => _CreateDeckDialog(
+                onCreate: (trimmedName) async {
+                  final db = AnkiDatabase.openFile(data.dbPath);
+                  try {
+                    await DeckRepository(db).create(trimmedName);
+                    return null;
+                  } on DuplicateDeckNameException catch (e) {
+                    return '牌组「${e.name}」已存在，请换一个名称';
+                  } on ArgumentError {
+                    return '请输入牌组名称';
+                  } catch (_) {
+                    return '创建失败，请重试';
+                  } finally {
+                    await db.close();
+                  }
+                },
+              ),
             );
-            if (name == null || name.isEmpty || !mounted) return;
-            final db = AnkiDatabase.openFile(data.dbPath);
-            try {
-              await DeckRepository(db).insert(Deck(name: name));
-            } finally {
-              await db.close();
-            }
-            if (!mounted) return;
+            if (created != true || !mounted) return;
             setState(() {
               _future = _load();
             });

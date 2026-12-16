@@ -18,11 +18,50 @@ import 'models.dart';
 /// in practice on both backends — but a bare duplicate insert is
 /// NOT silently replaced on SQLite.
 
+/// Thrown by [DeckRepository.create] when a deck with the same trimmed name
+/// already exists in the `decks` table.
+class DuplicateDeckNameException implements Exception {
+  const DuplicateDeckNameException(this.name);
+
+  final String name;
+
+  @override
+  String toString() => 'DuplicateDeckNameException: deck "$name" already exists.';
+}
+
 class DeckRepository {
   DeckRepository(this.db);
   final AnkiDatabase db;
 
   Future<int> insert(Deck deck) => db.insertDeck(deck);
+
+  /// Returns whether any row in `decks` already has the trimmed [name].
+  Future<bool> existsByName(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return false;
+    final rows =
+        await db.backend.query('decks', whereColumn: 'name', whereValue: trimmed);
+    return rows.isNotEmpty;
+  }
+
+  /// Creates a new deck with trimmed [name], rejecting empty/separator-only
+  /// names with [ArgumentError] and duplicate names with
+  /// [DuplicateDeckNameException].
+  Future<int> create(String name, {int? configId}) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty ||
+        trimmed.split('::').every((s) => s.trim().isEmpty)) {
+      throw ArgumentError('Deck name must not be empty.');
+    }
+    return db.transaction(() async {
+      final existing = await db.backend
+          .query('decks', whereColumn: 'name', whereValue: trimmed);
+      if (existing.isNotEmpty) {
+        throw DuplicateDeckNameException(trimmed);
+      }
+      return db.insertDeck(Deck(name: trimmed, configId: configId));
+    });
+  }
 
   Future<Deck?> getById(int id) async {
     final rows =

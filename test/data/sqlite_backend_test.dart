@@ -242,6 +242,95 @@ void main() {
       }
     });
   });
+
+  group('DeckRepository.create duplicate guard & legacy data safety', () {
+    test('creates trimmed deck name and rejects exact/trimmed duplicates',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('memo-deck-create-');
+      try {
+        final db = AnkiDatabase.openFile('${dir.path}/collection.db');
+        try {
+          final repo = DeckRepository(db);
+          final id = await repo.create('  测试牌组A  ');
+          expect(id, greaterThan(0));
+          expect(await repo.existsByName('测试牌组A'), isTrue);
+          expect(await repo.existsByName('  测试牌组A '), isTrue);
+
+          await expectLater(
+            repo.create('测试牌组A'),
+            throwsA(
+              isA<DuplicateDeckNameException>()
+                  .having((e) => e.name, 'name', '测试牌组A'),
+            ),
+          );
+          await expectLater(
+            repo.create('  测试牌组A  '),
+            throwsA(isA<DuplicateDeckNameException>()),
+          );
+
+          final all = await repo.getAll();
+          expect(all, hasLength(1));
+          expect(all.first.name, '测试牌组A');
+        } finally {
+          await db.close();
+        }
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('rejects empty, whitespace-only, and separator-only names', () async {
+      final dir = await Directory.systemTemp.createTemp('memo-deck-empty-');
+      try {
+        final db = AnkiDatabase.openFile('${dir.path}/collection.db');
+        try {
+          final repo = DeckRepository(db);
+          for (final bad in ['', '   ', '::', ' :: ']) {
+            await expectLater(
+              repo.create(bad),
+              throwsA(isA<ArgumentError>()),
+            );
+          }
+          expect(await repo.getAll(), isEmpty);
+        } finally {
+          await db.close();
+        }
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('reopening legacy DB with duplicate deck names does not crash and blocks further duplicates',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('memo-deck-legacy-');
+      try {
+        final dbPath = '${dir.path}/collection.db';
+        final seedDb = AnkiDatabase.openFile(dbPath);
+        await DeckRepository(seedDb).insert(Deck(id: 1, name: 'LegacyDup'));
+        await DeckRepository(seedDb).insert(Deck(id: 2, name: 'LegacyDup'));
+        await seedDb.close();
+
+        final reopened = AnkiDatabase.openFile(dbPath);
+        try {
+          final repo = DeckRepository(reopened);
+          expect((await repo.getAll()).map((d) => d.id), [1, 2]);
+          await expectLater(
+            repo.create('LegacyDup'),
+            throwsA(isA<DuplicateDeckNameException>()),
+          );
+          expect(await repo.getAll(), hasLength(2));
+
+          final newId = await repo.create('NewDeck');
+          expect(newId, greaterThan(2));
+          expect(await repo.getAll(), hasLength(3));
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+  });
 }
 
 class _FailingDeleteBackend implements DatabaseBackend {

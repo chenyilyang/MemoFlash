@@ -312,11 +312,41 @@ void main() {
       expect(created, isTrue);
     });
 
-    testWidgets('empty state when no decks', (tester) async {
+    testWidgets('empty state shows create-deck entry in Draft E style and fires callback',
+        (tester) async {
+      var created = false;
       await tester.pumpWidget(
-        const MaterialApp(home: DeckHome(decks: [])),
+        MaterialApp(
+          home: DeckHome(
+            decks: const [],
+            onCreateDeck: () => created = true,
+          ),
+        ),
       );
       expect(find.text('暂无牌组，请先导入'), findsOneWidget);
+      expect(find.text('新建牌组'), findsOneWidget);
+
+      final createText = tester.widget<Text>(find.text('新建牌组'));
+      expect(createText.style?.color, AppTheme.ink900);
+      final createContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('新建牌组'),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final createDec = createContainer.decoration! as BoxDecoration;
+      expect(createDec.color, Colors.transparent);
+      expect(
+        createDec.border,
+        Border.all(color: AppTheme.outlineButtonBorder, width: 1.25),
+      );
+      expect(
+        createDec.borderRadius,
+        BorderRadius.circular(AppTheme.controlRadius),
+      );
+
+      await tester.tap(find.text('新建牌组'));
+      expect(created, isTrue);
     });
   });
 
@@ -1184,6 +1214,237 @@ void main() {
       expect(find.text('DoomDeck'), findsNothing);
       expect(find.text('KeepDeck'), findsOneWidget);
       expect(signal.value, 1);
+    });
+  });
+
+  group('create deck fixes (empty state, duplicate guard, empty-name feedback, legacy duplicates)', () {
+    void mockDocsDir(String docsDir) {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+        if (call.method == 'getApplicationDocumentsDirectory') {
+          return docsDir;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+    }
+
+    Directory freshDocsDir(String tag) {
+      final dir = Directory('/tmp/memo-create-fix-$tag');
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+      dir.createSync(recursive: true);
+      addTearDown(() {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      return dir;
+    }
+
+    Future<void> pumpUntil(
+      WidgetTester tester,
+      Finder finder, {
+      int maxRounds = 80,
+    }) async {
+      for (var i = 0; i < maxRounds; i++) {
+        await tester.pump();
+        if (finder.evaluate().isNotEmpty) return;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    Future<void> pumpUntilGone(
+      WidgetTester tester,
+      Finder finder, {
+      int maxRounds = 80,
+    }) async {
+      for (var i = 0; i < maxRounds; i++) {
+        await tester.pump();
+        if (finder.evaluate().isEmpty) return;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    testWidgets('creates first deck directly from empty state and updates list',
+        (tester) async {
+      final docsDir = freshDocsDir('empty-create');
+      mockDocsDir(docsDir.path);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: DeckHomeLoader())),
+        );
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+      });
+      expect(find.text('新建牌组'), findsOneWidget);
+
+      await tester.tap(find.text('新建牌组'));
+      await tester.pumpAndSettle();
+
+      final createButtonFinder = find.widgetWithText(TextButton, '创建');
+      expect(tester.widget<TextButton>(createButtonFinder).onPressed, isNull);
+
+      await tester.enterText(find.byType(TextField), '首个牌组');
+      await tester.pump();
+      expect(tester.widget<TextButton>(createButtonFinder).onPressed, isNotNull);
+
+      await tester.runAsync(() async {
+        await tester.tap(createButtonFinder);
+        await pumpUntilGone(tester, find.byType(AlertDialog));
+        await pumpUntil(tester, find.text('首个牌组'));
+      });
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('暂无牌组，请先导入'), findsNothing);
+      expect(find.text('首个牌组'), findsOneWidget);
+
+      final db = AnkiDatabase.openFile('${docsDir.path}/memojourney/collection.db');
+      try {
+        final decks = await DeckRepository(db).getAll();
+        expect(decks.map((d) => d.name), ['首个牌组']);
+      } finally {
+        await db.close();
+      }
+    });
+
+    testWidgets('empty or whitespace name disables create button and shows feedback on submit',
+        (tester) async {
+      final docsDir = freshDocsDir('empty-name');
+      mockDocsDir(docsDir.path);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: DeckHomeLoader())),
+        );
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+      });
+
+      await tester.tap(find.text('新建牌组'));
+      await tester.pumpAndSettle();
+
+      final createBtn = find.widgetWithText(TextButton, '创建');
+      expect(tester.widget<TextButton>(createBtn).onPressed, isNull);
+
+      // Keyboard submit while empty shows validation feedback and keeps dialog open.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('请输入牌组名称'), findsOneWidget);
+
+      // Whitespace-only clears error on change, keeps button disabled, and rejects submit.
+      await tester.enterText(find.byType(TextField), '   ');
+      await tester.pump();
+      expect(tester.widget<TextButton>(createBtn).onPressed, isNull);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('请输入牌组名称'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(TextButton, '取消'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+
+      final db = AnkiDatabase.openFile('${docsDir.path}/memojourney/collection.db');
+      try {
+        expect(await DeckRepository(db).getAll(), isEmpty);
+      } finally {
+        await db.close();
+      }
+    });
+
+    testWidgets('duplicate deck name is blocked with clear message and no extra DB row',
+        (tester) async {
+      final docsDir = freshDocsDir('dup-guard');
+      mockDocsDir(docsDir.path);
+      await tester.runAsync(() async {
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 1, name: '测试牌组A'));
+        await db.close();
+
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: DeckHomeLoader())),
+        );
+        await pumpUntil(tester, find.text('测试牌组A'));
+      });
+
+      await tester.tap(find.text('新建牌组'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), '  测试牌组A  ');
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(find.widgetWithText(TextButton, '创建'));
+        await pumpUntil(tester, find.text('牌组「测试牌组A」已存在，请换一个名称'));
+      });
+
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('牌组「测试牌组A」已存在，请换一个名称'), findsOneWidget);
+
+      // Editing to a unique name clears the error and succeeds.
+      await tester.enterText(find.byType(TextField), '测试牌组B');
+      await tester.pump();
+      expect(find.text('牌组「测试牌组A」已存在，请换一个名称'), findsNothing);
+
+      await tester.runAsync(() async {
+        await tester.tap(find.widgetWithText(TextButton, '创建'));
+        await pumpUntilGone(tester, find.byType(AlertDialog));
+        await pumpUntil(tester, find.text('测试牌组B'));
+      });
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('测试牌组B'), findsOneWidget);
+
+      final db = AnkiDatabase.openFile('${docsDir.path}/memojourney/collection.db');
+      try {
+        final decks = await DeckRepository(db).getAll();
+        expect(decks.map((d) => d.name), ['测试牌组A', '测试牌组B']);
+      } finally {
+        await db.close();
+      }
+    });
+
+    testWidgets('legacy duplicate deck rows aggregate safely and delete cleanly',
+        (tester) async {
+      final docsDir = freshDocsDir('legacy-dup');
+      mockDocsDir(docsDir.path);
+      await tester.runAsync(() async {
+        final storeDir = Directory('${docsDir.path}/memojourney')
+          ..createSync(recursive: true);
+        final db = AnkiDatabase.openFile('${storeDir.path}/collection.db');
+        await DeckRepository(db).insert(Deck(id: 10, name: 'LegacyDup'));
+        await DeckRepository(db).insert(Deck(id: 11, name: 'LegacyDup'));
+        await CardRepository(db).insert(const Card(id: 1, nid: 1, did: 10, ord: 0));
+        await CardRepository(db).insert(const Card(id: 2, nid: 2, did: 11, ord: 0));
+        await db.close();
+
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: DeckHomeLoader())),
+        );
+        await pumpUntil(tester, find.text('LegacyDup'));
+      });
+
+      expect(find.text('LegacyDup'), findsOneWidget);
+      expect(find.text('待复习 2 · 共 2 张'), findsOneWidget);
+
+      // Deleting the node removes both legacy duplicate rows.
+      await tester.tap(find.byKey(const ValueKey('deck-more-10')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('deck-action-delete')));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const ValueKey('delete-deck-confirm')));
+        await pumpUntil(tester, find.text('暂无牌组，请先导入'));
+      });
+
+      final db = AnkiDatabase.openFile('${docsDir.path}/memojourney/collection.db');
+      try {
+        expect(await DeckRepository(db).getAll(), isEmpty);
+        expect(await CardRepository(db).getAll(), isEmpty);
+      } finally {
+        await db.close();
+      }
     });
   });
 }
